@@ -133,7 +133,9 @@ class SessionManager:
         finally:
             unlock_and_close(lock_fd)
 
-    def get(self, session_id: str, *, lease_token: str | None = None) -> SessionRecord:
+    def get(self, session_id: str, *, lease_token: str) -> SessionRecord:
+        if not isinstance(lease_token, str) or not lease_token:
+            raise CarPlayError("CarPlay lease token is required")
         clean = validate_safe_segment(session_id, label="session id", error_cls=CarPlayError)
         lock_fd = self._locked()
         try:
@@ -144,7 +146,7 @@ class SessionManager:
             unlock_and_close(lock_fd)
         if record is None:
             raise CarPlayError(f"Unknown or expired CarPlay session {session_id!r}")
-        if lease_token is not None and lease_token != record.lease_token:
+        if lease_token != record.lease_token:
             raise CarPlayError("CarPlay lease token does not match this session")
         return record
 
@@ -171,7 +173,7 @@ class SessionManager:
         finally:
             unlock_and_close(lock_fd)
 
-    def stop(self, session_id: str, *, lease_token: str | None = None) -> None:
+    def stop(self, session_id: str, *, lease_token: str) -> None:
         record = self.get(session_id, lease_token=lease_token)
         lock_fd = self._locked()
         try:
@@ -182,7 +184,7 @@ class SessionManager:
             unlock_and_close(lock_fd)
         shutil.rmtree(record.workdir, ignore_errors=True)
 
-    def enable(self, session_id: str, *, lease_token: str | None = None) -> SessionRecord:
+    def enable(self, session_id: str, *, lease_token: str) -> SessionRecord:
         record = self.get(session_id, lease_token=lease_token)
         backend = select_backend(record.backend)
         display = get_display_profile(record.display_id, self.paths)
@@ -190,7 +192,7 @@ class SessionManager:
         backend.enable(record, display, app)
         return self.mark_attached(session_id)
 
-    def capture(self, session_id: str, dest: Path, *, lease_token: str | None = None) -> Path:
+    def capture(self, session_id: str, dest: Path, *, lease_token: str) -> Path:
         record = self.get(session_id, lease_token=lease_token)
         if dest.exists():
             raise CarPlayError(f"Refusing to overwrite screenshot path {dest}")
@@ -200,6 +202,6 @@ class SessionManager:
             dest.unlink(missing_ok=True)
             raise
 
-    def tap(self, session_id: str, x: float, y: float, *, lease_token: str | None = None) -> None:
+    def tap(self, session_id: str, x: float, y: float, *, lease_token: str) -> None:
         record = self.get(session_id, lease_token=lease_token)
         select_backend(record.backend).tap(record, x, y)

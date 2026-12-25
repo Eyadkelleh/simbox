@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import struct
 import threading
+import zlib
 from http.client import HTTPConnection
 from pathlib import Path
+from subprocess import CompletedProcess
 
 import pytest
 
@@ -132,7 +135,7 @@ def test_sessions_are_isolated_and_cleaned_up(paths: SimboxPaths) -> None:
     manager.stop(first.session_id, lease_token=first.lease_token)
     assert not Path(first.workdir).exists()
     assert Path(second.workdir).is_dir()
-    manager.stop(second.session_id)
+    manager.stop(second.session_id, lease_token=second.lease_token)
 
 
 def test_expired_lease_is_reaped(paths: SimboxPaths) -> None:
@@ -145,7 +148,7 @@ def test_expired_lease_is_reaped(paths: SimboxPaths) -> None:
     record = manager.start(ttl_seconds=10)
     now["t"] = 1011.0
     with pytest.raises(CarPlayError, match="expired"):
-        manager.get(record.session_id)
+        manager.get(record.session_id, lease_token=record.lease_token)
     assert not Path(record.workdir).exists()
 
 
@@ -155,10 +158,10 @@ def test_enable_and_screenshot_fail_without_a_carplay_display(
     manager = SessionManager(paths)
     record = manager.start(backend="linux-x86sim")
     with pytest.raises(CarPlayError, match="cannot attach a CarPlay display"):
-        manager.enable(record.session_id)
+        manager.enable(record.session_id, lease_token=record.lease_token)
     dest = tmp_path / "carplay.png"
     with pytest.raises(CarPlayError, match="cannot capture"):
-        manager.capture(record.session_id, dest)
+        manager.capture(record.session_id, dest, lease_token=record.lease_token)
     assert not dest.exists()
     linux = LinuxX86SimBackend()
     with pytest.raises(CarPlayError, match="cannot attach"):
@@ -166,7 +169,7 @@ def test_enable_and_screenshot_fail_without_a_carplay_display(
     mac = MacSimBackend()
     with pytest.raises(CarPlayError, match="cannot attach"):
         mac.enable(record, get_display_profile("default"), get_app_profile("charge-a-smile"))
-    manager.stop(record.session_id)
+    manager.stop(record.session_id, lease_token=record.lease_token)
 
 
 def test_cli_json_and_http_report_the_same_attach_failure(
@@ -216,3 +219,188 @@ def test_cli_json_and_http_report_the_same_attach_failure(
 def test_http_refuses_non_loopback_bind(paths: SimboxPaths) -> None:
     with pytest.raises(CarPlayError, match="loopback"):
         serve_carplay_http(host="0.0.0.0", port=8765, paths=paths)
+
+
+def _png_bytes(width: int = 800, height: int = 480) -> bytes:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    raw = b"".join(b"\x00" + (b"\x10\x20\x30" * width) for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def test_missing_and_wrong_lease_are_rejected_on_cli_and_http(
+    paths: SimboxPaths, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    manager = SessionManager(paths)
+    record = manager.start()
+    listed = manager.list_sessions()
+    assert listed[0].to_dict().get("lease_token") is None
+
+    assert main(["carplay", "list", "--json"]) == 0
+    listed_json = json.loads(capsys.readouterr().out)
+    assert all("lease_token" not in item for item in listed_json)
+
+    shot = tmp_path / "no-lease.png"
+    missing_cmds = [
+        ["carplay", "status", record.session_id, "--json"],
+        ["carplay", "enable", record.session_id, "--json"],
+        ["carplay", "screenshot", record.session_id, "-o", str(shot), "--json"],
+        ["carplay", "tap", record.session_id, "10", "10", "--json"],
+        ["carplay", "stop", record.session_id, "--json"],
+    ]
+    for cmd in missing_cmds:
+        assert main(cmd) == 2
+        capsys.readouterr()
+    assert Path(record.workdir).is_dir()
+    assert not shot.exists()
+
+    wrong_cmds = [
+        ["carplay", "status", record.session_id, "--lease", "deadbeef", "--json"],
+        ["carplay", "enable", record.session_id, "--lease", "deadbeef", "--json"],
+        [
+            "carplay",
+            "screenshot",
+            record.session_id,
+            "-o",
+            str(shot),
+            "--lease",
+            "deadbeef",
+            "--json",
+        ],
+        ["carplay", "tap", record.session_id, "10", "10", "--lease", "deadbeef", "--json"],
+        ["carplay", "stop", record.session_id, "--lease", "deadbeef", "--json"],
+    ]
+    for cmd in wrong_cmds:
+        assert main(cmd) == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False
+        assert "lease" in payload["error"].lower()
+    assert Path(record.workdir).is_dir()
+    assert manager.get(record.session_id, lease_token=record.lease_token).attached is False
+    assert not shot.exists()
+
+    server = serve_carplay_http(host="127.0.0.1", port=0, paths=paths)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        routes = [
+            ("GET", f"/v1/sessions/{record.session_id}", None),
+            ("POST", f"/v1/sessions/{record.session_id}/enable", b"{}"),
+            ("POST", f"/v1/sessions/{record.session_id}/screenshot", b"{}"),
+            ("POST", f"/v1/sessions/{record.session_id}/tap", b'{"x":1,"y":1}'),
+            ("DELETE", f"/v1/sessions/{record.session_id}", None),
+        ]
+        for method, path, body in routes:
+            conn.request(method, path, body=body, headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            payload = json.loads(response.read().decode("utf-8"))
+            assert response.status == 400
+            assert payload["ok"] is False
+            conn.request(
+                method,
+                path,
+                body=body,
+                headers={"Content-Type": "application/json", "X-Simbox-Lease": "deadbeef"},
+            )
+            response = conn.getresponse()
+            payload = json.loads(response.read().decode("utf-8"))
+            assert response.status == 400
+            assert payload["ok"] is False
+        conn.request("GET", "/v1/sessions")
+        listed_http = json.loads(conn.getresponse().read().decode("utf-8"))
+        assert all("lease_token" not in item for item in listed_http["sessions"])
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert Path(record.workdir).is_dir()
+    manager.stop(record.session_id, lease_token=record.lease_token)
+
+
+def test_mac_sim_enable_and_capture_with_stubbed_simctl(
+    paths: SimboxPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    udid = "4E1C3F29-6BB2-422E-8647-F0CA2774949A"
+    connected = {"on": False}
+    commands: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> CompletedProcess[str]:
+        del kwargs
+        commands.append(list(cmd))
+        if cmd[:3] == ["xcrun", "simctl", "io"] and cmd[-1] == "enumerate":
+            if connected["on"]:
+                stdout = (
+                    "Connected Screens:\n"
+                    "(1) LCD:\n"
+                    "    Screen ID: 1\n"
+                    "    Name: LCD\n"
+                    "    Screen Type: Integrated\n"
+                    "    Pixel Size: {1179, 2556}\n"
+                    "(2) TVOut:\n"
+                    "    Screen ID: 2\n"
+                    "    Name: TVOut\n"
+                    "    Screen Type: TVOut\n"
+                    "    Pixel Size: {800, 480}\n"
+                )
+            else:
+                stdout = (
+                    "Connected Screens:\n"
+                    "(1) LCD:\n"
+                    "    Screen ID: 1\n"
+                    "    Name: LCD\n"
+                    "    Screen Type: Integrated\n"
+                    "    Pixel Size: {1179, 2556}\n"
+                    "Creatable Screens:\n"
+                    "(2) TVOut:\n"
+                    "    Screen ID: 2\n"
+                    "    Name: TVOut\n"
+                    "    Screen Type: TVOut\n"
+                    "    Pixel Size: {720, 480}\n"
+                )
+            return CompletedProcess(cmd, 0, stdout, "")
+        if "screenConfig" in cmd and "power" in cmd:
+            connected["on"] = True
+            return CompletedProcess(cmd, 0, "", "")
+        if "screenshot" in cmd:
+            Path(cmd[-1]).write_bytes(_png_bytes())
+            return CompletedProcess(cmd, 0, "Wrote screenshot\n", "")
+        if cmd[:4] == ["xcrun", "simctl", "list", "devices"]:
+            payload = {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-26-0": [
+                        {"udid": udid, "name": "iPhone 17 Pro"}
+                    ]
+                }
+            }
+            return CompletedProcess(cmd, 0, json.dumps(payload), "")
+        return CompletedProcess(cmd, 1, "", f"unexpected: {cmd}")
+
+    monkeypatch.setattr("simbox.carplay.backends.platform.system", lambda: "Darwin")
+    monkeypatch.setattr(
+        "simbox.carplay.backends.shutil.which",
+        lambda name: "/usr/bin/xcrun" if name in {"xcrun", "osascript"} else None,
+    )
+    monkeypatch.setattr("simbox.carplay.backends.run_argv", fake_run)
+    monkeypatch.setattr("simbox.carplay.backends.time.sleep", lambda _seconds: None)
+
+    manager = SessionManager(paths)
+    record = manager.start(backend="mac-sim", udid=udid)
+    attached = manager.enable(record.session_id, lease_token=record.lease_token)
+    assert attached.attached is True
+    dest = Path(record.workdir) / "carplay.png"
+    written = manager.capture(record.session_id, dest, lease_token=record.lease_token)
+    assert written == dest
+    assert dest.is_file()
+    assert dest.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert any("screenConfig" in cmd for cmd in commands)
+    assert any("screenshot" in cmd for cmd in commands)
+    manager.stop(record.session_id, lease_token=record.lease_token)

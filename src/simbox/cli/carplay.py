@@ -55,18 +55,30 @@ def register_carplay_parsers(
     ):
         item = sub.add_parser(name, parents=[json_parent], help=help_text)
         item.add_argument("session_id", help="Session id from simbox carplay start.")
-        item.add_argument("--lease", default=None, help="Lease token returned at session start.")
+        item.add_argument(
+            "--lease",
+            required=True,
+            help="Lease token returned at session start.",
+        )
     shot = sub.add_parser(
         "screenshot", parents=[json_parent], help="Capture the session CarPlay display."
     )
     shot.add_argument("session_id", help="Session id from simbox carplay start.")
     shot.add_argument("-o", "--output", required=True, help="PNG output path.")
-    shot.add_argument("--lease", default=None, help="Lease token returned at session start.")
+    shot.add_argument(
+        "--lease",
+        required=True,
+        help="Lease token returned at session start.",
+    )
     tap = sub.add_parser("tap", parents=[json_parent], help="Tap the session CarPlay display.")
     tap.add_argument("session_id", help="Session id from simbox carplay start.")
     tap.add_argument("x", type=float, help="CarPlay X coordinate in pixels.")
     tap.add_argument("y", type=float, help="CarPlay Y coordinate in pixels.")
-    tap.add_argument("--lease", default=None, help="Lease token returned at session start.")
+    tap.add_argument(
+        "--lease",
+        required=True,
+        help="Lease token returned at session start.",
+    )
     serve = sub.add_parser(
         "serve", parents=[json_parent], help="Serve the loopback CarPlay HTTP API."
     )
@@ -107,7 +119,7 @@ def handle_carplay_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         if args.json:
             print_json(record.to_dict(include_token=True))
         else:
-            print(f"{record.session_id} port={record.port}")
+            print(f"{record.session_id} port={record.port} lease={record.lease_token}")
         return 0
     if cmd == "list":
         sessions = [item.to_dict() for item in manager.list_sessions()]

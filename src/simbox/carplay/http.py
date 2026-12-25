@@ -51,9 +51,11 @@ class CarPlayHandler(BaseHTTPRequestHandler):
             raise CarPlayError("JSON body must be an object")
         return payload
 
-    def _token(self) -> str | None:
+    def _token(self) -> str:
         header = self.headers.get("X-Simbox-Lease")
-        return header if header else None
+        if not header:
+            raise CarPlayError("CarPlay lease token is required")
+        return header
 
     def do_GET(self) -> None:
         self._dispatch("GET")

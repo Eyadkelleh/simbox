@@ -1805,21 +1805,21 @@ List live CarPlay sessions.
 Show one CarPlay session.
 
 - `session_id`: Session id from simbox carplay start.
-- `--lease` `LEASE`: Lease token returned at session start.
+- `--lease` `LEASE` (required): Lease token returned at session start.
 
 #### `simbox carplay enable`
 
 Ask the session backend to attach a CarPlay display.
 
 - `session_id`: Session id from simbox carplay start.
-- `--lease` `LEASE`: Lease token returned at session start.
+- `--lease` `LEASE` (required): Lease token returned at session start.
 
 #### `simbox carplay stop`
 
 Stop a CarPlay session and release its port and workdir.
 
 - `session_id`: Session id from simbox carplay start.
-- `--lease` `LEASE`: Lease token returned at session start.
+- `--lease` `LEASE` (required): Lease token returned at session start.
 
 #### `simbox carplay screenshot`
 
@@ -1827,7 +1827,7 @@ Capture the session CarPlay display.
 
 - `session_id`: Session id from simbox carplay start.
 - `-o`, `--output` `OUTPUT` (required): PNG output path.
-- `--lease` `LEASE`: Lease token returned at session start.
+- `--lease` `LEASE` (required): Lease token returned at session start.
 
 #### `simbox carplay tap`
 
@@ -1836,7 +1836,7 @@ Tap the session CarPlay display.
 - `session_id`: Session id from simbox carplay start.
 - `x`: CarPlay X coordinate in pixels.
 - `y`: CarPlay Y coordinate in pixels.
-- `--lease` `LEASE`: Lease token returned at session start.
+- `--lease` `LEASE` (required): Lease token returned at session start.
 
 #### `simbox carplay serve`
 

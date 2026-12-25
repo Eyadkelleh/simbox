@@ -2,15 +2,18 @@
 
 Simbox can show and drive the iPhone screen. This page covers the CarPlay display: a second, external simulator screen, usually 800×480.
 
-This first integration is a contract. Callers talk to sessions, profiles, and a backend protocol. Engines plug in behind that protocol. No backend in this tree currently returns a CarPlay frame on Linux.
+Callers talk to sessions, profiles, and a backend protocol. Engines plug in behind that protocol. Linux x86Sim still cannot return a CarPlay frame. The Mac adapter can enable and capture when a real Simulator is present.
 
 ## What works
 
 - `simbox carplay backends` lists `linux-x86sim` and `mac-sim` and whether each can attach a display.
 - `simbox carplay profiles` lists display sizes and app profiles. Charge a Smile (`com.vibecoding.cas`) is the first app.
-- `simbox carplay start` creates an isolated session with its own id, lease token, loopback port, and workdir under `$SIMBOX_HOME/carplay`.
+- `simbox carplay start` creates an isolated session with its own id, lease token, loopback port, and workdir under `$SIMBOX_HOME/carplay`. Start returns the token.
+- Status, enable, screenshot, tap, and stop require that token. A missing or wrong token fails and does not change the session.
+- `simbox carplay list` and `GET /v1/sessions` omit lease tokens.
 - Several sessions can run at once, up to 32. Stop or lease expiry removes the workdir and frees the port.
 - `simbox carplay serve` exposes the same operations as loopback JSON HTTP.
+- On Darwin with `xcrun`, `mac-sim` can turn the CarPlay/TVOut display on and capture a PNG into the session workdir.
 - Extra display sizes and apps load from `$SIMBOX_HOME/carplay/displays/*.toml` and `$SIMBOX_HOME/carplay/apps/*.toml`.
 
 Built-in display profiles:
@@ -25,7 +28,7 @@ Built-in display profiles:
 ## What is stubbed
 
 - **Linux x86Sim.** x86Sim still documents no external displays or CarPlay. `simfb` creates integrated displays only. `set_carplay_state` returns `ENOTSUP`. The `linux-x86sim` backend reports that gap. `enable`, `screenshot`, and `tap` fail. They do not write a placeholder PNG.
-- **Mac iOS Simulator.** `mac-sim` is a real adapter: on Darwin with `xcrun` it enumerates displays with `simctl`, treats a connected CarPlay (or CarPlay-sized TVOut) screen as attached, and captures with `simctl io screenshot --display=CarPlay`. This Linux tree cannot live-test that path. Enabling CarPlay still depends on Simulator's I/O menu or an external tool such as `serve-carplay`. `simctl` has no public CarPlay tap; tap needs `serve-carplay` on `PATH`.
+- **Mac iOS Simulator.** `mac-sim` enumerates connected screens with `simctl io enumerate`. If CarPlay is not connected, it tries `simctl io <udid> screenConfig --display=<id> power on`, then Simulator's I/O → External Displays → CarPlay through `osascript` (Accessibility required), which is the same menu path `serve-carplay` uses. Capture uses `simctl io screenshot` and writes a validated PNG. `simctl` has no public `enable-carplay` verb. Xcode 27 Device Hub has no Simulator I/O menu; Apple's current CarPlay Simulator docs describe a physical iPhone. This Linux host cannot produce a live CarPlay PNG.
 - **MCP.** There is no CarPlay MCP tool yet. Agents should use the CLI with `--json` or the HTTP API below.
 
 ## How the pieces fit
@@ -49,6 +52,7 @@ Profiles sit beside the session manager. A session stores profile ids, so a new 
 simbox carplay backends --json
 simbox carplay profiles --json
 simbox carplay start --app charge-a-smile --display default --json
+simbox carplay status SESSION --lease TOKEN --json
 simbox carplay enable SESSION --lease TOKEN --json
 simbox carplay screenshot SESSION -o carplay.png --lease TOKEN
 simbox carplay tap SESSION 400 240 --lease TOKEN
@@ -72,7 +76,7 @@ curl -s -X POST http://127.0.0.1:8765/v1/sessions \
   -d '{"backend":"auto","app":"charge-a-smile","display":"default"}'
 ```
 
-Session mutations send the lease token as `X-Simbox-Lease`.
+Every route that reads or changes an existing session requires `X-Simbox-Lease`.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -126,7 +130,9 @@ Then pass `--app my-app` or `--display dash`.
 ## Not yet possible
 
 - A live CarPlay framebuffer on Linux x86Sim.
-- Automatic CarPlay enablement on a Mac without Simulator UI or `serve-carplay`.
+- A live CarPlay PNG from this Linux environment.
+- A public `simctl` verb whose only job is “enable CarPlay”.
+- Xcode 27 Device Hub CarPlay for a simulated iPhone.
 - Dual phone + CarPlay streaming in the Simbox console.
 - Black-frame recovery, visual baselines, and CarPlay MCP tools.
 - Shipping Apple simulator binaries, entitlements, or CarPlay frameworks. Those stay on the host that already has them.
