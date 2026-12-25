@@ -99,6 +99,7 @@ LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "MeshWorkerConfig": ("simbox.deploy.mesh_worker", "MeshWorkerConfig"),
     "probe_host_capabilities": ("simbox.deploy", "probe_host_capabilities"),
     "run_deploy_server": ("simbox.deploy", "run_deploy_server"),
+    "serve_carplay_http": ("simbox.carplay.http", "serve_carplay_http"),
     "run_mesh_worker": ("simbox.deploy.mesh_worker", "run_mesh_worker"),
     "RemoteMeshClient": ("simbox.fabric.drivers.remote_mesh", "RemoteMeshClient"),
     "build_remote_mesh_executors": (

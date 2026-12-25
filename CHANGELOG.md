@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **CarPlay session contract.** `simbox carplay` starts isolated sessions with leases, ports, and display/app profiles, including Charge a Smile and the 800×480 default size. Linux x86Sim still cannot attach a CarPlay display, and those commands fail instead of inventing a frame. See [CarPlay sessions](docs/carplay.md).
+
 ### Removed
 
 - **The `mac-tart-vm` backend.** Simbox no longer runs macOS virtual machines on a Mac through Tart. It had only been tested with mocks. A `simbox.toml` or saved record that still names it gets an error that says so and what to do, and your Tart virtual machines are not touched. macOS virtual machines on Linux (`linux-kvm-vm`), simulators on a Mac (`mac-native`) and real iPhones (`physical-ios`) stay.

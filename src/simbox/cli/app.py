@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, overload
 
 from simbox import get_version
 from simbox.cli.acceptance import handle_acceptance, register_acceptance
+from simbox.cli.carplay import handle_carplay_command, register_carplay_parsers
 from simbox.cli.common import NATIVE_VERBS, add_verbosity_flags, make_json_parent, print_json
 from simbox.cli.completion import generate_completion, register_completion_parser
 from simbox.cli.dev import handle_dev_command, register_dev_parsers
@@ -93,7 +94,7 @@ COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("fabric", "workflow", "build", "test", "verify", "replay", "sweep", "state", "up", "down"),
     ),
     ("Everyday commands", EVERYDAY_COMMANDS),
-    ("Simulators and apps, in full", ("native", "dev", "turbo")),
+    ("Simulators and apps, in full", ("native", "dev", "turbo", "carplay")),
     ("macOS virtual machines", ("vm", "snapshot", "iphone", "profiles", "drivers")),
     (
         "Other machines and tools",
@@ -329,6 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_physical_ios_parsers(subparsers, json_parent)
     register_acceptance(subparsers, json_parent)
     register_native_parsers(subparsers, json_parent)
+    register_carplay_parsers(subparsers, json_parent)
     register_turbo_parsers(subparsers, json_parent)
     register_dev_parsers(subparsers, json_parent)
     register_drivers_parsers(subparsers, json_parent)
@@ -463,6 +465,10 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
     if args.command == "iphone":
         rc = handle_iphone_command(paths, args, config=config)
+        return int(ExitCode.GUEST_ERROR) if (rc != 0 and structured) else rc
+
+    if args.command == "carplay":
+        rc = handle_carplay_command(paths, args)
         return int(ExitCode.GUEST_ERROR) if (rc != 0 and structured) else rc
 
     if args.command == "native":
