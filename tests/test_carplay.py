@@ -32,7 +32,6 @@ from simbox.carplay.linux import (
     linux_display_profile,
     missing_condition,
     require_scale2_mode,
-    source_supports_scale2,
     write_stark_config,
 )
 from simbox.carplay.mcp import call_tool
@@ -273,6 +272,20 @@ def test_guest_commands_use_spawn_and_holder_binds(tmp_path: Path) -> None:
     )
     assert argv[3] == "spawn"
     assert "raw" not in argv
+    boot = guest_spawn_argv(
+        Path("/usr/bin/x86sim"),
+        "carplay-exp-272",
+        [
+            "launchctl",
+            "bootstrap",
+            "user/0",
+            "/runtime/System/Library/LaunchDaemons/com.apple.carkitd.plist",
+        ],
+    )
+    assert boot[3] == "spawn"
+    assert "bootstrap" in boot
+    assert "unload" not in boot
+    assert "raw" not in boot
     bind = holder_bind_argv(42, tmp_path / "simfb", tmp_path / "SimFramebuffer")
     assert bind[:2] == ["nsenter", "--mount=/proc/42/ns/mnt"]
     assert "unshare" not in bind
@@ -281,14 +294,6 @@ def test_guest_commands_use_spawn_and_holder_binds(tmp_path: Path) -> None:
     assert library_supports_carplay(library) is not None
     library.write_bytes(b"PurpleTVOut and simfb-power-tvout")
     assert library_supports_carplay(library) is None
-    source = tmp_path / "simfb.c"
-    source.write_text("PurpleTVOut\nsimfb-power-tvout\n", encoding="utf-8")
-    assert source_supports_scale2(source) is not None
-    source.write_text(
-        "if (disp_of(d)->type == 1) scale = 2;\nsimfb-power-tvout\n",
-        encoding="utf-8",
-    )
-    assert source_supports_scale2(source) is None
 
 
 def test_silent_spawn_succeeds_and_stale_scale2_log_is_rejected(
@@ -328,10 +333,39 @@ def test_silent_spawn_succeeds_and_stale_scale2_log_is_rejected(
         None,
         log,
         None,
+        None,
     )
     with pytest.raises(CarPlayError, match="cannot attach") as stale:
         require_scale2_mode(inputs, before)
     assert stale.value.hint is not None and "scale 2" in stale.value.hint
+
+    older = tmp_path / "older-simfb"
+    older.write_bytes(b"older TVOut library")
+    source = tmp_path / "scale2.c"
+    source.write_text(
+        "if (disp_of(d)->type == 1) scale = 2;\nsimfb-power-tvout\n",
+        encoding="utf-8",
+    )
+    mismatched = LinuxCarPlayInputs(
+        None,
+        older,
+        None,
+        None,
+        None,
+        "carplay-exp-272",
+        None,
+        None,
+        None,
+        2,
+        None,
+        None,
+        None,
+        source,
+        None,
+    )
+    with pytest.raises(CarPlayError, match="cannot attach") as unbound:
+        require_scale2_mode(mismatched, None)
+    assert unbound.value.hint is not None and "digest" in unbound.value.hint
 
 
 def test_review_rejects_black_frame_and_view_does_not_invent_one(tmp_path: Path) -> None:

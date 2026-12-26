@@ -9,6 +9,7 @@ and never treats a phone screenshot as a CarPlay frame.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import struct
@@ -43,7 +44,9 @@ _HOLDER_ENV = "SIMBOX_CARPLAY_HOLDER_PID"
 _SIMFB_TARGET_ENV = "SIMBOX_CARPLAY_SIMFB_TARGET"
 _MODE_LOG_ENV = "SIMBOX_CARPLAY_MODE_LOG"
 _SOURCE_ENV = "SIMBOX_CARPLAY_SIMFB_SOURCE"
-_SCALE2_SOURCE = "if (disp_of(d)->type == 1) scale = 2;"
+_RUNTIME_ENV = "SIMBOX_CARPLAY_RUNTIME"
+_SCALE2_SHA256 = "5c11f65764cd5b4cf88761963f70fe1a3d115237e812150f88a7026fe93b6406"
+_POWER_HOST_DIR = Path("/tmp/xdg-runtime-box-7")  # noqa: S108  # host path of the mapped library trigger
 _POWER_TRIGGER = b"simfb-power-tvout"
 _TVOUT_NAME = b"PurpleTVOut"
 _SCALE2_MODE = "360x240@2x"
@@ -68,6 +71,7 @@ class LinuxCarPlayInputs:
     simfb_target: Path | None
     mode_log: Path | None
     simfb_source: Path | None
+    runtime: Path | None
 
 
 def _env_path(name: str) -> Path | None:
@@ -100,6 +104,7 @@ def load_inputs() -> LinuxCarPlayInputs:
         simfb_target=_env_path(_SIMFB_TARGET_ENV),
         mode_log=_configured_path(_MODE_LOG_ENV),
         simfb_source=_env_path(_SOURCE_ENV),
+        runtime=_env_path(_RUNTIME_ENV),
     )
 
 
@@ -118,19 +123,20 @@ def _holder_pid() -> int | None:
     return pid if pid > 1 else None
 
 
-def source_supports_scale2(path: Path) -> str | None:
-    """The scale-2 change is in code. Strings alone do not prove it."""
+def binary_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def binary_is_scale2(path: Path) -> bool:
+    """The scale-2 change is in the compiled library, identified by its recorded digest."""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        return binary_sha256(path) == _SCALE2_SHA256
     except OSError:
-        return "condition 5: the framebuffer source could not be read"
-    if _SCALE2_SOURCE not in text:
-        return (
-            "condition 5: the framebuffer source does not set TVOut type 1 preferred UI scale to 2"
-        )
-    if "simfb-power-tvout" not in text:
-        return "condition 4: the framebuffer source has no simfb-power-tvout trigger"
-    return None
+        return False
 
 
 def library_supports_carplay(path: Path) -> str | None:
@@ -198,17 +204,18 @@ def missing_condition(inputs: LinuxCarPlayInputs | None = None) -> str | None:
             "condition 5: TVOut preferred UI scale must be 2 "
             f"(360x240 points at 720x480); got {item.tvout_scale}"
         )
-    source_ok = item.simfb_source is not None and source_supports_scale2(item.simfb_source) is None
-    if not source_ok and item.mode_log is None:
+    binary_ok = item.simfb is not None and binary_is_scale2(item.simfb)
+    if not binary_ok and item.mode_log is None:
         return (
-            "condition 5: scale 2 is not proved by PurpleTVOut or simfb-power-tvout strings. "
-            f"Set {_SOURCE_ENV} to the scale-2 framebuffer source, or {_MODE_LOG_ENV} "
-            "for a mode line written after this enable"
+            "condition 5: scale 2 is not proved by an unrelated source file or by "
+            "PurpleTVOut strings. The bound library must match sha256 "
+            f"{_SCALE2_SHA256}, or {_MODE_LOG_ENV} must receive a mode line after this enable"
         )
-    if item.simfb_source is not None:
-        source_gap = source_supports_scale2(item.simfb_source)
-        if source_gap is not None:
-            return source_gap
+    if item.runtime is None or not item.runtime.is_dir():
+        return (
+            "condition 2: CarPlay launch plists live in the runtime, not the device folder; "
+            f"set {_RUNTIME_ENV}"
+        )
     if item.installed_cache is None:
         return (
             "condition 3: the private cache copy must be bound over the installed cache "
@@ -217,7 +224,15 @@ def missing_condition(inputs: LinuxCarPlayInputs | None = None) -> str | None:
     if item.power_dir is None or not item.power_dir.is_dir():
         return (
             "condition 4: display 2 must be turned on while the dashboard is up; "
-            f"set {_POWER_ENV} to the CarPlay framebuffer power directory"
+            f"set {_POWER_ENV} to {_POWER_HOST_DIR} unless the library was rebuilt"
+        )
+    rebuilt = os.environ.get("SIMBOX_CARPLAY_POWER_REBUILT", "").strip() == "1"
+    if item.power_dir.resolve() != _POWER_HOST_DIR and not rebuilt:
+        return (
+            "condition 4: the mapped library watches "
+            "/Volumes/SystemRoot/tmp/xdg-runtime-box-7/simfb-power-tvout, "
+            f"which is host {_POWER_HOST_DIR}. Set {_POWER_ENV} to that directory "
+            "unless the library is rebuilt and SIMBOX_CARPLAY_POWER_REBUILT=1"
         )
     if item.ring is None:
         return (
@@ -446,6 +461,25 @@ def guest_spawn(
     return output
 
 
+def _job_print(inputs: LinuxCarPlayInputs, job: str) -> str | None:
+    """Return launchctl print output, or None when the job is not loaded."""
+    if inputs.x86sim is None:
+        return None
+    argv = guest_spawn_argv(
+        inputs.x86sim,
+        inputs.device,
+        ["launchctl", "print", f"user/0/{job}"],
+    )
+    try:
+        proc = run_argv(argv, timeout=30.0, c_locale=True)
+    except SubprocessError:
+        return None
+    output = f"{proc.stdout}{proc.stderr}".strip()
+    if proc.returncode != 0 or not output:
+        return output or None
+    return output
+
+
 def _start_carplay_services(inputs: LinuxCarPlayInputs) -> None:
     """Start carkitd and CarPlayApp after the shim is on the insert list."""
     if inputs.x86sim is None or inputs.shim is None:
@@ -478,7 +512,28 @@ def _start_carplay_services(inputs: LinuxCarPlayInputs) -> None:
             "linux-x86sim cannot attach a CarPlay display",
             hint="condition 2: the CarPlay shim is not on X86SIM_A64_DYLD_INSERT_LIBRARIES",
         )
-    for job in ("com.apple.carkitd", "com.apple.CarPlayApp"):
+    if inputs.runtime is None:
+        raise CarPlayError(
+            "linux-x86sim cannot attach a CarPlay display",
+            hint="condition 2: runtime root is missing",
+        )
+    for job, plist_name in (
+        ("com.apple.carkitd", "com.apple.carkitd.plist"),
+        ("com.apple.CarPlayApp", "com.apple.CarPlayApp.plist"),
+    ):
+        loaded = _job_print(inputs, job)
+        if loaded is None or "Could not find" in loaded or "not find service" in loaded:
+            plist = inputs.runtime / "System" / "Library" / "LaunchDaemons" / plist_name
+            if not plist.is_file():
+                raise CarPlayError(
+                    "linux-x86sim cannot attach a CarPlay display",
+                    hint=f"condition 2: runtime plist is missing: {plist}",
+                )
+            guest_spawn(
+                inputs.x86sim,
+                inputs.device,
+                ["launchctl", "bootstrap", "user/0", str(plist)],
+            )
         guest_spawn(inputs.x86sim, inputs.device, ["launchctl", "kickstart", f"user/0/{job}"])
         printed = guest_spawn(
             inputs.x86sim,
@@ -486,7 +541,7 @@ def _start_carplay_services(inputs: LinuxCarPlayInputs) -> None:
             ["launchctl", "print", f"user/0/{job}"],
             require_output=True,
         )
-        if "running" not in printed:
+        if "state = running" not in printed and "running" not in printed:
             raise CarPlayError(
                 "linux-x86sim cannot attach a CarPlay display",
                 hint=f"condition 2: {job} is not running",
@@ -557,16 +612,16 @@ def require_scale2_mode(
     inputs: LinuxCarPlayInputs,
     before: tuple[int, int] | None,
 ) -> None:
-    """Accept scale 2 from the loaded source, or from a mode line written after enable."""
-    source_ok = (
-        inputs.simfb_source is not None and source_supports_scale2(inputs.simfb_source) is None
-    )
+    """Accept scale 2 from the bound library digest, or from a mode line written after enable."""
+    source_ok = inputs.simfb is not None and binary_is_scale2(inputs.simfb)
     if inputs.mode_log is None or not inputs.mode_log.is_file():
         if source_ok:
             return
         raise CarPlayError(
             "linux-x86sim cannot attach a CarPlay display",
-            hint="condition 5: no scale-2 framebuffer source and no fresh TVOut mode line",
+            hint=(
+                "condition 5: bound library is not the scale-2 digest and no fresh TVOut mode line"
+            ),
         )
     stat = inputs.mode_log.stat()
     fresh = before is None or (stat.st_size, stat.st_mtime_ns) != before
@@ -583,7 +638,7 @@ def require_scale2_mode(
     raise CarPlayError(
         "linux-x86sim cannot attach a CarPlay display",
         hint=(
-            "condition 5: scale 2 was not shown by the loaded source "
+            "condition 5: scale 2 was not shown by the bound library digest "
             "or a mode line written after enable"
         ),
     )
