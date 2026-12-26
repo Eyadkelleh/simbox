@@ -52,7 +52,6 @@ from simbox.carplay.profiles import (
 )
 from simbox.carplay.review import review_frame
 from simbox.carplay.sessions import SessionManager
-from simbox.carplay.view import VIEW_HTML
 from simbox.cli.app import main
 from simbox.errors import CarPlayError
 from simbox.paths import SimboxPaths
@@ -432,14 +431,12 @@ def test_linux_screenshot_stores_phone_frame_with_padded_stride(
     manager.stop(record.session_id, lease_token=record.lease_token)
 
 
-def test_review_rejects_black_frame_and_view_does_not_invent_one(tmp_path: Path) -> None:
+def test_review_rejects_black_frame(tmp_path: Path) -> None:
     black = tmp_path / "carplay.png"
     black.write_bytes(_solid_png(720, 480, 0, 0, 0))
     report = review_frame(black)
     assert report["accepted"] is False
     assert report["black_frame"] is True
-    assert "Phone and CarPlay" in VIEW_HTML
-    assert "does not invent" in VIEW_HTML
 
 
 def test_mcp_status_requires_the_lease(paths: SimboxPaths) -> None:
@@ -488,6 +485,12 @@ def test_cli_json_and_http_report_the_same_attach_failure(
         conn.request("GET", "/v1/health")
         health = json.loads(conn.getresponse().read().decode("utf-8"))
         assert health["ok"] is True
+        for path in ("/", "/view"):
+            conn.request("GET", path)
+            response = conn.getresponse()
+            body = response.read().decode("utf-8")
+            assert response.status == 404
+            assert "Phone and CarPlay" not in body
         conn.request(
             "POST",
             f"/v1/sessions/{session_id}/enable",

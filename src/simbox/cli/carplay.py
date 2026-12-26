@@ -90,11 +90,6 @@ def register_carplay_parsers(
     )
     review.add_argument("session_id", help="Session id from simbox carplay start.")
     review.add_argument("--lease", required=True, help="Lease token returned at session start.")
-    sub.add_parser(
-        "view",
-        parents=[json_parent],
-        help="Print the loopback phone and CarPlay view URL.",
-    )
     sub.add_parser("mcp", parents=[json_parent], help="Serve CarPlay MCP tools on stdio.")
 
 
@@ -185,9 +180,6 @@ def handle_carplay_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         )
         print_json(report)
         return 0 if report["accepted"] else 1
-    if cmd == "view":
-        print("http://127.0.0.1:8765/view")
-        return 0
     if cmd == "mcp":
         if args.json:
             raise CarPlayError("simbox carplay mcp does not support --json")
