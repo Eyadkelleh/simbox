@@ -1,11 +1,9 @@
 /*
- * screenfix — fill a 0x0 PurpleTVOut CarPlay size.
+ * screenfix — fill a 0x0 CarKit CarPlay size.
  *
- * CarKit reads the TVOut display size while Charge a Smile starts. On the
- * Linux TVOut path that size can be 0x0, and FrontBoardServices traps in
- * FBSDisplayMode validityCheck. This library replaces a zero pixel size with
- * 720x480 and a zero physical size with 150x100 mm. Non-zero sizes, including
- * the phone display, stay unchanged.
+ * Charge a Smile reads CRDisplayScaleInfo and CARScreenInfo. On the Linux
+ * TVOut path those sizes can be 0x0. A zero pixel size becomes 720x480. A
+ * zero physical size becomes 150x100 mm. Non-zero sizes stay unchanged.
  *
  * Optional: set SIMBOX_CARPLAY_SCREEN_FIX to the built dylib and append it to
  * X86SIM_A64_DYLD_INSERT_LIBRARIES.
@@ -18,155 +16,79 @@
  * A Linux clang without an Apple iOS Simulator SDK cannot emit that Mach-O.
  */
 
-#include <dlfcn.h>
-#include <objc/runtime.h>
-
-enum { SCREENFIX_WIDTH = 720, SCREENFIX_HEIGHT = 480 };
-enum { SCREENFIX_PHYS_WIDTH_MM = 150, SCREENFIX_PHYS_HEIGHT_MM = 100 };
+#include <stddef.h>
+#include <stdint.h>
 
 typedef struct {
-    double width;
-    double height;
-} SFSize;
+    double w, h;
+} Size;
+typedef void *id;
+typedef void *SEL;
+typedef void *Class;
+typedef void *Method;
+typedef void (*IMP)(void);
 
-typedef SFSize (*SFSizeFn)(id, SEL);
-typedef long (*SFLongFn)(id, SEL);
+extern Class objc_getClass(const char *);
+extern SEL sel_registerName(const char *);
+extern Method class_getInstanceMethod(Class, SEL);
+extern IMP method_setImplementation(Method, IMP);
+extern void *dlopen(const char *, int);
 
-static SFSizeFn orig_mode_pixel;
-static SFSizeFn orig_mode_size;
-static SFSizeFn orig_mode_physical;
-static SFLongFn orig_mode_width;
-static SFLongFn orig_mode_height;
-static SFSizeFn orig_config_pixel;
-static SFSizeFn orig_config_size;
-static SFSizeFn orig_config_physical;
-static SFSizeFn orig_display_pixel;
-static SFSizeFn orig_display_size;
+static const Size PIXELS = {720, 480}, MM = {150, 100};
 
-static int size_is_empty(SFSize size)
+static int zero(Size s)
 {
-    return size.width <= 0.0 || size.height <= 0.0;
+    return !(s.w > 0 && s.h > 0);
 }
 
-static SFSize filled_pixels(SFSize size)
+typedef id (*ScaleInit)(id, SEL, Size, Size, id, long, id, id, long);
+static ScaleInit orig_init;
+
+static id fixed_init(id self, SEL cmd, Size phys, Size px, id areas, long type, id zoom, id scale, long hide)
 {
-    if (size_is_empty(size)) {
-        size.width = (double)SCREENFIX_WIDTH;
-        size.height = (double)SCREENFIX_HEIGHT;
+    if (zero(px)) {
+        px = PIXELS;
     }
-    return size;
-}
-
-static SFSize filled_physical(SFSize size)
-{
-    if (size_is_empty(size)) {
-        size.width = (double)SCREENFIX_PHYS_WIDTH_MM;
-        size.height = (double)SCREENFIX_PHYS_HEIGHT_MM;
+    if (zero(phys)) {
+        phys = MM;
     }
-    return size;
+    return orig_init(self, cmd, phys, px, areas, type, zoom, scale, hide);
 }
 
-static SFSize hook_mode_pixel(id self, SEL cmd)
+typedef Size (*SizeGet)(id, SEL);
+static SizeGet orig_px, orig_phys;
+
+static Size fixed_px(id s, SEL c)
 {
-    return filled_pixels(orig_mode_pixel(self, cmd));
+    Size v = orig_px(s, c);
+    return zero(v) ? PIXELS : v;
 }
 
-static SFSize hook_mode_size(id self, SEL cmd)
+static Size fixed_phys(id s, SEL c)
 {
-    return filled_pixels(orig_mode_size(self, cmd));
+    Size v = orig_phys(s, c);
+    return zero(v) ? MM : v;
 }
 
-static SFSize hook_mode_physical(id self, SEL cmd)
+static IMP swap(const char *cls, const char *sel, IMP imp)
 {
-    return filled_physical(orig_mode_physical(self, cmd));
-}
-
-static long hook_mode_width(id self, SEL cmd)
-{
-    long value = orig_mode_width(self, cmd);
-    return value > 0 ? value : SCREENFIX_WIDTH;
-}
-
-static long hook_mode_height(id self, SEL cmd)
-{
-    long value = orig_mode_height(self, cmd);
-    return value > 0 ? value : SCREENFIX_HEIGHT;
-}
-
-static SFSize hook_config_pixel(id self, SEL cmd)
-{
-    return filled_pixels(orig_config_pixel(self, cmd));
-}
-
-static SFSize hook_config_size(id self, SEL cmd)
-{
-    return filled_pixels(orig_config_size(self, cmd));
-}
-
-static SFSize hook_config_physical(id self, SEL cmd)
-{
-    return filled_physical(orig_config_physical(self, cmd));
-}
-
-static SFSize hook_display_pixel(id self, SEL cmd)
-{
-    return filled_pixels(orig_display_pixel(self, cmd));
-}
-
-static SFSize hook_display_size(id self, SEL cmd)
-{
-    return filled_pixels(orig_display_size(self, cmd));
-}
-
-static void swizzle_size(Class cls, const char *name, IMP hook, SFSizeFn *orig)
-{
-    SEL sel = sel_registerName(name);
-    Method method = class_getInstanceMethod(cls, sel);
-    if (method == NULL || *orig != NULL) {
-        return;
+    Class c = objc_getClass(cls);
+    Method m = c ? class_getInstanceMethod(c, sel_registerName(sel)) : NULL;
+    if (!m) {
+        return NULL;
     }
-    *orig = (SFSizeFn)method_getImplementation(method);
-    method_setImplementation(method, hook);
+    return method_setImplementation(m, imp);
 }
 
-static void swizzle_long(Class cls, const char *name, IMP hook, SFLongFn *orig)
+__attribute__((constructor)) static void install(void)
 {
-    SEL sel = sel_registerName(name);
-    Method method = class_getInstanceMethod(cls, sel);
-    if (method == NULL || *orig != NULL) {
-        return;
-    }
-    *orig = (SFLongFn)method_getImplementation(method);
-    method_setImplementation(method, hook);
-}
-
-static void screenfix_patch(void)
-{
-    Class mode = objc_getClass("FBSDisplayMode");
-    Class config = objc_getClass("FBSDisplayConfiguration");
-    Class display = objc_getClass("CADisplay");
-    if (mode != NULL) {
-        swizzle_size(mode, "pixelSize", (IMP)hook_mode_pixel, &orig_mode_pixel);
-        swizzle_size(mode, "size", (IMP)hook_mode_size, &orig_mode_size);
-        swizzle_size(mode, "physicalSize", (IMP)hook_mode_physical, &orig_mode_physical);
-        swizzle_long(mode, "width", (IMP)hook_mode_width, &orig_mode_width);
-        swizzle_long(mode, "height", (IMP)hook_mode_height, &orig_mode_height);
-    }
-    if (config != NULL) {
-        swizzle_size(config, "pixelSize", (IMP)hook_config_pixel, &orig_config_pixel);
-        swizzle_size(config, "size", (IMP)hook_config_size, &orig_config_size);
-        swizzle_size(config, "physicalSize", (IMP)hook_config_physical, &orig_config_physical);
-    }
-    if (display != NULL) {
-        swizzle_size(display, "pixelSize", (IMP)hook_display_pixel, &orig_display_pixel);
-        swizzle_size(display, "size", (IMP)hook_display_size, &orig_display_size);
-    }
-}
-
-__attribute__((constructor)) static void screenfix_load(void)
-{
-    dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices",
-        RTLD_NOW);
-    dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_NOW);
-    screenfix_patch();
+    dlopen("/System/Library/PrivateFrameworks/CarKit.framework/CarKit", 2);
+    dlopen("/System/Library/PrivateFrameworks/CarPlayDisplayUtils.framework/CarPlayDisplayUtils", 2);
+    const char *scaleClass = "_TtC6CarKit18CRDisplayScaleInfo";
+    orig_init = (ScaleInit)swap(
+        scaleClass,
+        "initWithPhysicalSize:pixelSize:viewAreas:screenType:zoomSetting:pointScaleOverride:hideSmartZoom:",
+        (IMP)fixed_init);
+    orig_px = (SizeGet)swap("CARScreenInfo", "pixelSize", (IMP)fixed_px);
+    orig_phys = (SizeGet)swap("CARScreenInfo", "physicalSize", (IMP)fixed_phys);
 }

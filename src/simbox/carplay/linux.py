@@ -220,6 +220,10 @@ def missing_condition(inputs: LinuxCarPlayInputs | None = None) -> str | None:
             f"set {_RUNTIME_ENV}"
         )
     screen_fix_raw = os.environ.get(_SCREEN_FIX_ENV, "").strip()
+    if screen_fix_raw and any(ch.isspace() for ch in screen_fix_raw):
+        return f"{_SCREEN_FIX_ENV} path must not contain whitespace"
+    if item.screen_fix is not None and any(ch.isspace() for ch in str(item.screen_fix)):
+        return f"{_SCREEN_FIX_ENV} path must not contain whitespace"
     if screen_fix_raw and (item.screen_fix is None or not item.screen_fix.is_file()):
         return (
             f"{_SCREEN_FIX_ENV} is set but the screen-size library is missing; "
@@ -503,6 +507,11 @@ def _start_carplay_services(inputs: LinuxCarPlayInputs) -> None:
         raise CarPlayError(
             "linux-x86sim cannot attach a CarPlay display",
             hint="condition 2: the CarPlay shim path must not contain whitespace",
+        )
+    if inputs.screen_fix is not None and any(ch.isspace() for ch in str(inputs.screen_fix)):
+        raise CarPlayError(
+            "linux-x86sim cannot attach a CarPlay display",
+            hint="SIMBOX_CARPLAY_SCREEN_FIX path must not contain whitespace",
         )
     libraries = dyld_insert_libraries(
         os.environ.get("X86SIM_A64_DYLD_INSERT_LIBRARIES", "libsimshim.dylib:libsimaudio.dylib"),

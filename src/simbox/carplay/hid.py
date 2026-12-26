@@ -78,7 +78,7 @@ def digitizer_message(
     ny = y / float(height)
     ns = time.time_ns() if timestamp_ns is None else timestamp_ns
     touching = 1 if down else 0
-    mask = 0x40000 | 3
+    mask = 3
     message = bytearray(_HEAD + 2 * _PAYLOAD)
     struct.pack_into("<I", message, 0x18, _PAYLOAD)
     message[0x1C] = 2
