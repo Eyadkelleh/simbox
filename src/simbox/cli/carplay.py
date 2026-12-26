@@ -100,7 +100,10 @@ def register_carplay_parsers(
     sub.add_parser("mcp", parents=[json_parent], help="Serve CarPlay MCP tools on stdio.")
 
 
-def handle_carplay_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
+def handle_carplay_command(
+    paths: SimboxPaths, args: argparse.Namespace, config: object | None = None
+) -> int:
+    del config
     manager = SessionManager(paths)
     cmd = args.carplay_cmd
     if cmd == "backends":

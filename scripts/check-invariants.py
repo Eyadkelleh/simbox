@@ -44,8 +44,6 @@ src/simbox/cli/iphone.py missing-timeout de681c3c3f
 src/simbox/config.py suppression ade8871bf2
 src/simbox/deploy/onboarding.py unused-definition refresh_capabilities
 src/simbox/engine/prebuilt.py unused-definition select_linux_x86_64_release
-src/simbox/engine/source_build.py suppression a133d698ef
-src/simbox/engine/source_build.py unused-definition _source_install_lock
 src/simbox/fabric/artifacts.py unused-definition inspect_app_bundle_id
 src/simbox/fabric/darwin_host.py unused-definition probe_darwin_memory_gb
 src/simbox/fabric/drivers/linux_x86sim.py suppression 0448dbc10c 2520f1f136
@@ -63,14 +61,11 @@ src/simbox/fabric/visual_diff.py unused-definition compare_png_files
 src/simbox/fabric/warm_pool_models.py unused-definition get_slot_by_id
 src/simbox/logging_setup.py suppression 9f8b3c7708
 src/simbox/native/client.py missing-timeout 60693a6c70
-src/simbox/native/client.py suppression 1ac2e002d6
-src/simbox/native/models.py missing-timeout 22966b5a2a
 src/simbox/native/models.py unused-definition read_x86sim_device_udid_from_path
 src/simbox/native/parsers.py unused-definition probe_x86sim_gpus probe_x86sim_runtimes
 src/simbox/qmp.py unused-definition system_powerdown send_text click_at AutoPauseController
-src/simbox/smoke.py suppression e8c7b5ff9f
 src/simbox/ssh/client.py unused-definition close_master copy_to_guest copy_from_guest
-src/simbox/turbo/pool.py suppression 0774d94295
+src/simbox/turbo/pool.py suppression c7c38162bf
 src/simbox/turbo/pool.py unused-definition freeze_lock
 src/simbox/vm.py unused-definition set_extra_args
 tests/test_benchmark.py suppression 053934e145 a693fc2bdd d753c3f183
@@ -85,8 +80,7 @@ tests/test_deploy_mesh_server.py sleep 2f67ed2717
 tests/test_deploy_mesh_worker.py sleep 80c1fa8663
 tests/test_deploy_mesh_worker.py suppression 6433d9dcd1
 tests/test_doctor.py suppression a7b81a0289
-tests/test_engine_source_build.py suppression c1daa2c481 e63ddd636b 7647fa4e29 2a71f4547f 1bc966da69
-tests/test_engine_source_build.py suppression 59b24c3ada
+tests/test_engine_source_build.py suppression 7647fa4e29 2a71f4547f
 tests/test_fabric_cas_transfer.py suppression d0fcfb9258 a70d40e059 101d42e423 a004aea32b f8ae7a12b0
 tests/test_fabric_driver_android.py sleep 0f95eb1cd2 3ba808dc4d 644c85cf3e 9ba16f42e3
 tests/test_fabric_driver_android.py suppression d9a430297e db36635a81 d73d6ed23a 615b682bec

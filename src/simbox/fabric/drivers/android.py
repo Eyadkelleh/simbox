@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -59,6 +59,7 @@ from simbox.fabric.models import (
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
+    ProbeHost,
     host_cpu_cores,
     host_memory_gb,
     merge_labels,
@@ -72,6 +73,7 @@ from simbox.fabric.protocol import (
     validate_driver_launch_args,
     validate_driver_path,
     validate_driver_preset,
+    validate_probe_target,
 )
 from simbox.fabric.router import normalize_android_api_level
 from simbox.paths import SimboxPaths, is_generic_system_root
@@ -137,8 +139,8 @@ _SYSDIR_PKG_RE = re.compile(
     r"([A-Za-z0-9][A-Za-z0-9._-]{0,63})[/\\]([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:[/\\]|\Z)",
     re.ASCII | re.IGNORECASE,
 )
-_SYSDIR_KEY_INDEX_RE = re.compile(r"^image\.sysdir\.([1-9][0-9]{0,2})\Z", re.ASCII)
 _MAX_SYSDIR_INDEX = 16
+_SYSDIR_KEYS = tuple(f"image.sysdir.{i}" for i in range(1, _MAX_SYSDIR_INDEX + 1))
 _EMULATOR_SERIAL_PORT_RE = re.compile(r"^emulator-([0-9]{1,5})\Z", re.ASCII)
 _PRESET_SEP_RE = re.compile(r"[\s_-]+")
 _ASCII_INT_RE = re.compile(r"^[+-]?[0-9]{1,10}\Z", re.ASCII)
@@ -945,11 +947,11 @@ def _scan_system_images_with_status(
     ``(package_id, sdk_root)`` pair so callers can filter by per-root tool availability
     and host architecture compatibility before deduplicating across roots.
     """
-    candidates: list[tuple[int, AndroidSystemImage]] = []
+    candidates: list[AndroidSystemImage] = []
     seen_pkg_roots: set[tuple[str, str]] = set()
     truncated_roots: list[Path] = []
 
-    for root_idx, root in enumerate(sdk_roots):
+    for root in sdk_roots:
         _check_deadline(deadline)
         root_key = _canonical_path_key(root)
         sys_img_root = root / "system-images"
@@ -961,82 +963,57 @@ def _scan_system_images_with_status(
             continue
         remaining = _MAX_SYSTEM_IMAGE_SCAN_ENTRIES
         root_truncated = False
-        try:
-            api_entries, consumed, trunc = _bounded_scandir_sorted(
-                sys_img_root, remaining_budget=remaining, deadline=deadline
-            )
-            remaining -= consumed
-            root_truncated = root_truncated or trunc
-        except OSError:
-            continue
-        for api_entry in api_entries:
-            _check_deadline(deadline)
-            api_name = api_entry.name
-            if not _is_valid_android_runtime_token(api_name):
-                continue
+
+        def directories(
+            parent: Path | str, valid_name: Callable[[str], bool]
+        ) -> Iterator[os.DirEntry[str]]:
+            nonlocal remaining, root_truncated
             try:
-                if not api_entry.is_dir(follow_symlinks=False):
+                entries, consumed, truncated = _bounded_scandir_sorted(
+                    parent, remaining_budget=remaining, deadline=deadline
+                )
+            except OSError:
+                return
+            remaining -= consumed
+            root_truncated = root_truncated or truncated
+            for entry in entries:
+                _check_deadline(deadline)
+                if not valid_name(entry.name):
                     continue
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        yield entry
+                except OSError:
+                    continue
+
+        for api in directories(sys_img_root, _is_valid_android_runtime_token):
+            if remaining <= 0:
+                root_truncated = True
+                break
+            for tag in directories(api.path, _is_safe_sdk_segment):
                 if remaining <= 0:
                     root_truncated = True
                     break
-                tag_entries, consumed, trunc = _bounded_scandir_sorted(
-                    api_entry.path, remaining_budget=remaining, deadline=deadline
-                )
-                remaining -= consumed
-                root_truncated = root_truncated or trunc
-            except OSError:
-                continue
-            for tag_entry in tag_entries:
-                _check_deadline(deadline)
-                tag_name = tag_entry.name
-                if not _is_safe_sdk_segment(tag_name):
-                    continue
-                try:
-                    if not tag_entry.is_dir(follow_symlinks=False):
-                        continue
-                    if remaining <= 0:
-                        root_truncated = True
-                        break
-                    abi_entries, consumed, trunc = _bounded_scandir_sorted(
-                        tag_entry.path, remaining_budget=remaining, deadline=deadline
-                    )
-                    remaining -= consumed
-                    root_truncated = root_truncated or trunc
-                except OSError:
-                    continue
-                for abi_entry in abi_entries:
-                    _check_deadline(deadline)
-                    abi_name = abi_entry.name
-                    if not _is_safe_sdk_segment(abi_name):
-                        continue
-                    abi_path = Path(abi_entry.path)
-                    try:
-                        if not abi_entry.is_dir(follow_symlinks=False):
-                            continue
-                    except OSError:
-                        continue
+                for abi in directories(tag.path, _is_safe_sdk_segment):
+                    abi_path = Path(abi.path)
                     if not _is_complete_system_image_dir(abi_path):
                         continue
-                    pkg_id = f"system-images;{api_name};{tag_name};{abi_name}"
+                    pkg_id = f"system-images;{api.name};{tag.name};{abi.name}"
                     pkg_root_key = (pkg_id.lower(), root_key)
                     if not _SYSTEM_IMAGE_PKG_RE.match(pkg_id) or pkg_root_key in seen_pkg_roots:
                         continue
                     seen_pkg_roots.add(pkg_root_key)
-                    api_major, api_minor = _extract_api_version(api_name)
+                    api_major, api_minor = _extract_api_version(api.name)
                     candidates.append(
-                        (
-                            root_idx,
-                            AndroidSystemImage(
-                                package_id=pkg_id,
-                                runtime=api_name,
-                                api_level=api_major,
-                                tag=tag_name,
-                                abi=abi_name,
-                                path=abi_path,
-                                sdk_root=root,
-                                api_minor=api_minor,
-                            ),
+                        AndroidSystemImage(
+                            package_id=pkg_id,
+                            runtime=api.name,
+                            api_level=api_major,
+                            tag=tag.name,
+                            abi=abi.name,
+                            path=abi_path,
+                            sdk_root=root,
+                            api_minor=api_minor,
                         )
                     )
             if remaining <= 0 and root_truncated:
@@ -1044,20 +1021,17 @@ def _scan_system_images_with_status(
         if root_truncated:
             truncated_roots.append(root)
 
+    # Stable sorting keeps SDK root priority for identical packages.
     candidates.sort(
-        key=lambda item: (
-            *_api_version_sort_key(item[1].api_level, item[1].api_minor),
-            _TAG_PRIORITY.get(item[1].tag.lower(), 99),
-            item[1].runtime,
-            item[1].tag,
-            item[1].abi,
-            item[0],
+        key=lambda img: (
+            *_api_version_sort_key(img.api_level, img.api_minor),
+            _TAG_PRIORITY.get(img.tag.lower(), 99),
+            img.runtime,
+            img.tag,
+            img.abi,
         )
     )
-    return _SystemImageScanResult(
-        images=[img for _idx, img in candidates],
-        truncated_roots=tuple(truncated_roots),
-    )
+    return _SystemImageScanResult(candidates, tuple(truncated_roots))
 
 
 def _is_abi_compatible_with_host(abi: str, host_arch: str) -> bool:
@@ -1239,16 +1213,6 @@ def _parse_avd_ini_lines(raw: str) -> dict[str, str]:
         if key_l and key_l not in parsed:
             parsed[key_l] = val.strip()
     return parsed
-
-
-def _sysdir_key_sort_rank(key_l: str) -> tuple[int, int, str] | None:
-    """Return emulator search-order rank for numbered ``image.sysdir.<N>`` keys."""
-    match = _SYSDIR_KEY_INDEX_RE.match(key_l)
-    if match is not None:
-        idx = int(match.group(1))
-        if 1 <= idx <= _MAX_SYSDIR_INDEX:
-            return (0, idx, key_l)
-    return None
 
 
 @dataclass(frozen=True)
@@ -1481,29 +1445,22 @@ def _extract_sysdir_metadata(
     ``unverified=True`` whenever winning boot-file paths have no parsed runtime identity,
     conflict across entries, or lack a complete core boot file set under any single root.
     """
-    ordered: list[tuple[tuple[int, int, str], str]] = []
-    for key_l, val_s in entries.items():
-        rank = _sysdir_key_sort_rank(key_l)
-        if rank is None or not val_s:
-            continue
-        ordered.append((rank, val_s))
-    ordered.sort(key=lambda item: item[0])
-
     candidates: list[_SysdirCandidate] = []
-    for _, value in ordered:
-        candidate = _sysdir_candidate(value)
-        if candidate is not None:
+    for key in _SYSDIR_KEYS:
+        value = entries.get(key)
+        if value and (candidate := _sysdir_candidate(value)) is not None:
             candidates.append(candidate)
     if not candidates:
         return _SysdirRootEvaluation(has_sysdir_entries=False)
 
-    eval_roots: Sequence[Path | None] = _dedupe_sdk_roots(sdk_roots) if sdk_roots else (None,)
-    evaluations = [_evaluate_sysdir_candidates_for_root(candidates, root) for root in eval_roots]
-
-    # Incomplete or conflicting boot files outrank metadata-only fallbacks.
-    for ev in evaluations:
+    evaluations = []
+    for root in _dedupe_sdk_roots(sdk_roots) or (None,):
+        ev = _evaluate_sysdir_candidates_for_root(candidates, root)
         if ev.has_complete_boot_files and not ev.unverified:
             return ev
+        evaluations.append(ev)
+
+    # Incomplete or conflicting boot files outrank metadata-only fallbacks.
     for ev in evaluations:
         if ev.has_boot_files:
             return ev
@@ -1580,7 +1537,6 @@ def _read_avd_metadata_from_disk(
 
         config_entries: dict[str, str] = config or {}
         cfg_eval = _extract_sysdir_metadata(config_entries, sdk_roots=effective_sdk_roots)
-        ptr_eval = _extract_sysdir_metadata(pointer_entries, sdk_roots=effective_sdk_roots)
         target_val = pointer_entries.get("target") or config_entries.get("target")
         target_rt: str | None = None
         if target_val and _is_valid_android_runtime_token(target_val):
@@ -1588,7 +1544,9 @@ def _read_avd_metadata_from_disk(
 
         # A pointer may supply runtime identity, but only config.ini can establish
         # bootability or a launch root. Conflicting files block target fallback.
-        source = cfg_eval if cfg_eval.unverified or cfg_eval.runtime is not None else ptr_eval
+        source = cfg_eval
+        if not cfg_eval.unverified and cfg_eval.runtime is None:
+            source = _extract_sysdir_metadata(pointer_entries, sdk_roots=effective_sdk_roots)
         runtime = source.runtime
         if runtime is None and not source.unverified:
             runtime = target_rt
@@ -2385,23 +2343,19 @@ class AndroidDriver:
         image_sdk_root: Path,
     ) -> Path | None:
         """Return an ``avdmanager`` binary able to resolve packages under ``image_sdk_root``."""
-        if self._avdmanager_override is not None:
-            if not is_executable_file(self._avdmanager_override):
+        manager = self._avdmanager_override
+        if manager is None:
+            local = _find_avdmanager_in_sdk_root(image_sdk_root)
+            if local is not None:
+                return local
+            manager = tools.avdmanager
+            if manager is None:
                 return None
-            ov_root = _infer_avdmanager_sdk_root(self._avdmanager_override)
-            if ov_root is None or _paths_same_dir(ov_root, image_sdk_root):
-                return self._avdmanager_override
+        elif not is_executable_file(manager):
             return None
 
-        local_mgr = _find_avdmanager_in_sdk_root(image_sdk_root)
-        if local_mgr is not None:
-            return local_mgr
-
-        if tools.avdmanager is not None:
-            mgr_root = _infer_avdmanager_sdk_root(tools.avdmanager)
-            if mgr_root is None or _paths_same_dir(mgr_root, image_sdk_root):
-                return tools.avdmanager
-        return None
+        root = _infer_avdmanager_sdk_root(manager)
+        return manager if root is None or _paths_same_dir(root, image_sdk_root) else None
 
     def _resolve_creatable_system_images(
         self,
@@ -2419,39 +2373,30 @@ class AndroidDriver:
         ``avdmanager``.
         """
         scan_result = _scan_system_images_with_status(tools.sdk_roots, deadline=deadline)
-        all_candidates = scan_result.images
         _check_deadline(deadline)
         mgr_by_root: dict[str, Path | None] = {}
+
+        def manager_for(root: Path) -> Path | None:
+            key = _canonical_path_key(root)
+            if key not in mgr_by_root:
+                mgr_by_root[key] = self._resolve_avdmanager_for_sdk_root(tools, root)
+            return mgr_by_root[key]
+
         for root in tools.sdk_roots:
             _check_deadline(deadline)
-            rkey = _canonical_path_key(root)
-            if rkey not in mgr_by_root:
-                mgr_by_root[rkey] = self._resolve_avdmanager_for_sdk_root(tools, root)
+            manager_for(root)
 
-        creatable: list[AndroidSystemImage] = []
-        incompatible_abi: list[AndroidSystemImage] = []
-        seen_pkgs: set[str] = set()
-        seen_incompat_pkgs: set[str] = set()
-        for img in all_candidates:
-            rkey = _canonical_path_key(img.sdk_root)
-            if rkey not in mgr_by_root:
-                mgr_by_root[rkey] = self._resolve_avdmanager_for_sdk_root(tools, img.sdk_root)
-            if mgr_by_root[rkey] is None:
+        creatable: dict[str, AndroidSystemImage] = {}
+        incompatible: dict[str, AndroidSystemImage] = {}
+        for img in scan_result.images:
+            if manager_for(img.sdk_root) is None:
                 continue
-            pkg_lower = img.package_id.lower()
-            if not _is_abi_compatible_with_host(img.abi, host_arch):
-                if pkg_lower not in seen_incompat_pkgs:
-                    seen_incompat_pkgs.add(pkg_lower)
-                    incompatible_abi.append(img)
-                continue
-            if pkg_lower in seen_pkgs:
-                continue
-            seen_pkgs.add(pkg_lower)
-            creatable.append(img)
+            group = creatable if _is_abi_compatible_with_host(img.abi, host_arch) else incompatible
+            group.setdefault(img.package_id.lower(), img)
         return _CreatableImageInventory(
-            all_images=all_candidates,
-            creatable_images=creatable,
-            incompatible_abi_images=incompatible_abi,
+            all_images=scan_result.images,
+            creatable_images=list(creatable.values()),
+            incompatible_abi_images=list(incompatible.values()),
             mgr_by_root=mgr_by_root,
             truncated_roots=scan_result.truncated_roots,
         )
@@ -2620,81 +2565,47 @@ class AndroidDriver:
         Returns ``(cpu_accel_available, kvm_available, warnings)``.
         """
         warnings: list[str] = []
-        accel_proc_ok = False
-        accel_warning: str | None = None
-
         try:
-            accel_proc = self._run_cmd(
+            proc = self._run_cmd(
                 [str(emulator_bin), "-accel-check"],
                 timeout=_DEFAULT_PROBE_CMD_TIMEOUT,
                 sdk_root=sdk_root,
                 deadline=deadline,
             )
-            accel_proc_ok, accel_warning = _parse_accel_check_output(
-                accel_proc.returncode,
-                accel_proc.stdout,
-                accel_proc.stderr,
+            available, warning = _parse_accel_check_output(
+                proc.returncode, proc.stdout, proc.stderr
             )
-        except _DeadlineExpired:
-            raise
         except FabricError as exc:
-            accel_proc_ok = False
-            accel_warning = sanitize_warning(f"emulator -accel-check failed: {exc}")
+            available = False
+            warning = sanitize_warning(f"emulator -accel-check failed: {exc}")
 
         if host_os == "linux":
-            kvm_dev_ok, kvm_dev_warning = _probe_kvm_device(self._kvm_device)
-            if not kvm_dev_ok:
-                if kvm_dev_warning:
-                    warnings.append(sanitize_warning(kvm_dev_warning))
-                if accel_warning and (
-                    not kvm_dev_warning or "/dev/kvm" not in accel_warning.lower()
-                ):
-                    warnings.append(sanitize_warning(accel_warning))
-                return False, False, warnings
-            if not accel_proc_ok:
-                if accel_warning:
-                    warnings.append(sanitize_warning(accel_warning))
-                return False, False, warnings
-            return True, True, warnings
-
-        if host_os == "darwin":
-            hvf_sysctl_ok: bool | None = None
-            sysctl_bin = self._which("sysctl", self._build_env())
-            if sysctl_bin is not None:
-                try:
-                    sys_proc = self._run_cmd(
-                        [str(sysctl_bin), "-n", "kern.hv_support"],
+            kvm_ok, kvm_warning = _probe_kvm_device(self._kvm_device)
+            if not kvm_ok:
+                available = False
+                if kvm_warning:
+                    warnings.append(sanitize_warning(kvm_warning))
+                    if warning and "/dev/kvm" in warning.lower():
+                        warning = None
+        elif host_os == "darwin":
+            sysctl = self._which("sysctl", self._build_env())
+            if sysctl is not None:
+                with contextlib.suppress(FabricError):
+                    hv = self._run_cmd(
+                        [str(sysctl), "-n", "kern.hv_support"],
                         timeout=min(_DEFAULT_PROBE_CMD_TIMEOUT, 5.0),
                         deadline=deadline,
                     )
-                    if sys_proc.returncode == 0:
-                        raw_hv = sys_proc.stdout.strip()
-                        if raw_hv == "1":
-                            hvf_sysctl_ok = True
-                        elif raw_hv == "0":
-                            hvf_sysctl_ok = False
-                except _DeadlineExpired:
-                    raise
-                except FabricError:
-                    hvf_sysctl_ok = None
+                    if hv.returncode == 0 and hv.stdout.strip() == "0":
+                        warnings.append(
+                            "macOS Hypervisor.framework (kern.hv_support=0) is unavailable; "
+                            "Android Emulator lacks HVF CPU acceleration."
+                        )
+                        return False, False, warnings
 
-            if hvf_sysctl_ok is False:
-                warnings.append(
-                    "macOS Hypervisor.framework (kern.hv_support=0) is unavailable; "
-                    "Android Emulator lacks HVF CPU acceleration."
-                )
-                return False, False, warnings
-            if not accel_proc_ok:
-                if accel_warning:
-                    warnings.append(sanitize_warning(accel_warning))
-                return False, False, warnings
-            return True, False, warnings
-
-        if not accel_proc_ok:
-            if accel_warning:
-                warnings.append(sanitize_warning(accel_warning))
-            return False, False, warnings
-        return True, False, warnings
+        if not available and warning:
+            warnings.append(sanitize_warning(warning))
+        return available, host_os == "linux" and available, warnings
 
     def _probe_gpu_rendering(
         self,
@@ -2967,40 +2878,28 @@ class AndroidDriver:
         deadline: float | None = None,
     ) -> NodeCapabilityManifest:
         """Probe Android SDK tools, CPU acceleration, GPU rendering, AVDs, and system images."""
-        effective_node_id = (
-            validate_fabric_slug(node_id, "node_id") if node_id is not None else self._node_id
-        )
-        if not isinstance(labels, tuple):
-            raise FabricError(f"labels must be a tuple of strings, got {type(labels).__name__}")
-        caller_labels = merge_labels(labels)
+        effective_node_id, caller_labels = validate_probe_target(self._node_id, node_id, labels)
         clean_deadline = _validate_deadline(deadline)
 
         host_os = normalize_host_os()
         host_arch = normalize_host_arch()
-        cpu_cores = host_cpu_cores()
-        memory_gb = host_memory_gb()
-        probed_at = utc_now_iso()
+        host = ProbeHost(
+            node_id=effective_node_id,
+            host_os=host_os,
+            host_arch=host_arch,
+            cpu_cores=host_cpu_cores(),
+            memory_gb=host_memory_gb(),
+            probed_at=utc_now_iso(),
+        )
 
         def unavailable(status: NodeStatus, message: str) -> NodeCapabilityManifest:
             return NodeCapabilityManifest(
-                node_id=effective_node_id,
+                **host,
                 backend=self.backend,
                 provenance=self.provenance,
                 status=status,
-                host_os=host_os,
-                host_arch=host_arch,
-                cpu_cores=cpu_cores,
-                memory_gb=memory_gb,
-                gpu_available=False,
-                gpu_name=None,
-                kvm_available=False,
-                engine_version=None,
-                supported_platforms=(),
-                supported_runtimes=(),
-                supported_steps=(),
                 labels=merge_labels(("local", host_os, "android"), caller_labels),
                 warnings=(sanitize_warning(message),),
-                probed_at=probed_at,
             )
 
         try:
@@ -3204,24 +3103,18 @@ class AndroidDriver:
             )
 
             return NodeCapabilityManifest(
-                node_id=effective_node_id,
+                **host,
                 backend=self.backend,
                 provenance=self.provenance,
                 status=status,
-                host_os=host_os,
-                host_arch=host_arch,
-                cpu_cores=cpu_cores,
-                memory_gb=memory_gb,
                 gpu_available=gpu_available,
                 gpu_name=gpu_name,
                 kvm_available=kvm_available,
-                engine_version=None,
                 supported_platforms=ANDROID_SUPPORTED_PLATFORMS,
                 supported_runtimes=supported_runtimes,
                 supported_steps=supported_steps,
                 labels=all_labels,
                 warnings=tuple(warnings),
-                probed_at=probed_at,
             )
         except _DeadlineExpired as exc:
             return unavailable(NodeStatus.OFFLINE, str(exc))
@@ -3236,70 +3129,42 @@ class AndroidDriver:
         avds = self._list_avds(emulator_bin, sdk_root=primary_sdk_root)
         by_avd, unresolved = self._resolve_avd_serial_map(adb_bin, sdk_root=primary_sdk_root)
 
-        ordered_names: list[str] = list(avds)
-        seen_names: set[str] = set(avds)
-        for live_avd in sorted(by_avd):
-            if live_avd not in seen_names:
-                seen_names.add(live_avd)
-                ordered_names.append(live_avd)
-
         unresolved_serials = [u.serial for u in unresolved]
         results: list[dict[str, Any]] = []
-        for avd_name in ordered_names:
-            matches = by_avd.get(avd_name, [])
+        for name in avds + sorted(by_avd.keys() - set(avds)):
+            matches = by_avd.get(name, [])
+            record: dict[str, Any] = {"name": name, "device_id": name, "serial": None}
+            details: dict[str, Any] = {}
             if not matches:
-                stopped_record: dict[str, Any] = {
-                    "name": avd_name,
-                    "device_id": avd_name,
-                    "serial": None,
-                    "state": "unknown" if unresolved_serials else "stopped",
-                    "platform": "android",
-                    "backend": self.backend.value,
-                }
+                state = "unknown" if unresolved_serials else "stopped"
                 if unresolved_serials:
-                    stopped_record["unresolved_serials"] = list(unresolved_serials)
-                results.append(stopped_record)
-                continue
-
-            if len(matches) > 1:
-                results.append(
-                    {
-                        "name": avd_name,
-                        "device_id": avd_name,
-                        "serial": None,
-                        "serials": [m.serial for m in matches],
-                        "ambiguous": True,
-                        "state": "offline",
-                        "platform": "android",
-                        "backend": self.backend.value,
-                    }
-                )
-                continue
-
-            entry = matches[0]
-            if entry.adb_state == "device":
-                booted = self._is_boot_completed(adb_bin, entry.serial, sdk_root=primary_sdk_root)
-                state = "running" if booted else "booting"
-            elif entry.adb_state == "offline":
+                    details["unresolved_serials"] = list(unresolved_serials)
+            elif len(matches) > 1:
+                record.update(serials=[m.serial for m in matches], ambiguous=True)
                 state = "offline"
-            elif entry.adb_state in {"unauthorized", "authorizing"}:
-                state = "unauthorized"
             else:
-                state = "offline"
-
-            record: dict[str, Any] = {
-                "name": avd_name,
-                "device_id": avd_name,
-                "serial": entry.serial,
-                "state": state,
-                "platform": "android",
-                "backend": self.backend.value,
-                "adb_state": entry.adb_state,
-            }
-            if "model" in entry.properties:
-                record["model"] = entry.properties["model"]
+                entry = matches[0]
+                state = self._attachment_state(adb_bin, entry, primary_sdk_root, fallback="offline")
+                record["serial"] = entry.serial
+                details["adb_state"] = entry.adb_state
+                if "model" in entry.properties:
+                    details["model"] = entry.properties["model"]
+            record.update(state=state, platform="android", backend=self.backend.value)
+            record.update(details)
             results.append(record)
         return results
+
+    def _attachment_state(
+        self, adb_bin: Path, entry: _AdbDevice, sdk_root: Path | None, *, fallback: str
+    ) -> str:
+        if entry.adb_state == "device":
+            booted = self._is_boot_completed(adb_bin, entry.serial, sdk_root=sdk_root)
+            return "running" if booted else "booting"
+        if entry.adb_state == "offline":
+            return "offline"
+        if entry.adb_state in {"unauthorized", "authorizing"}:
+            return "unauthorized"
+        return fallback
 
     def _verify_existing_avd_matches_spec(
         self,
@@ -3419,14 +3284,8 @@ class AndroidDriver:
         matches = by_avd.get(avd_name, [])
         if len(matches) == 1:
             entry = matches[0]
-            if entry.adb_state == "device":
-                booted = self._is_boot_completed(adb_bin, entry.serial, sdk_root=sdk_root)
-                return ("running" if booted else "booting"), entry.serial
-            if entry.adb_state == "offline":
-                return "offline", entry.serial
-            if entry.adb_state in {"unauthorized", "authorizing"}:
-                return "unauthorized", entry.serial
-            return "unknown", entry.serial
+            state = self._attachment_state(adb_bin, entry, sdk_root, fallback="unknown")
+            return state, entry.serial
         if len(matches) > 1 or unresolved:
             return "unknown", None
         return "stopped", None

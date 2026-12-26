@@ -63,6 +63,33 @@ def _make_fat_macho_bytes(uuids: list[uuid.UUID]) -> bytes:
     return bytes(fat_hdr) + bytes(body)
 
 
+def _mk_proc(
+    root: Path,
+    pid: int,
+    *,
+    uid: int,
+    start: int,
+    env: bytes | None,
+    state: str = "S",
+    cmdline: bytes = b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00",
+    cgroup: str | None = None,
+) -> Path:
+    pdir = root / str(pid)
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "status").write_text(
+        f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n", encoding="utf-8"
+    )
+    (pdir / "stat").write_text(
+        f"{pid} (x86sim) {state} " + " ".join(["0"] * 18) + f" {start} 0 0\n", encoding="utf-8"
+    )
+    (pdir / "cmdline").write_bytes(cmdline)
+    if env is not None:
+        (pdir / "environ").write_bytes(env)
+    if cgroup is not None:
+        (pdir / "cgroup").write_text(f"0::{cgroup}\n", encoding="utf-8")
+    return pdir
+
+
 def _make_fake_exe(tmp_path: Path) -> Path:
     exe = tmp_path / "x86sim"
     exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -4083,7 +4110,7 @@ def test_round71_early_sigstop_rollback_interrupt_persists_unresumed_pids(
     monkeypatch.setattr(
         turbo_pool,
         "_discover_device_pids",
-        lambda _name, **_kw: [(4242, 777), (4243, 888)],
+        lambda _name, **_kw: [(4241, 666), (4242, 777), (4243, 888)],
     )
     fd_to_pid: dict[int, int] = {}
 
@@ -4096,10 +4123,10 @@ def test_round71_early_sigstop_rollback_interrupt_persists_unresumed_pids(
 
     def _send_sig(fd: int, sig: int, *_a: Any) -> None:
         pid = fd_to_pid[fd]
-        if pid == 4242 and sig == _signal.SIGSTOP:
+        if pid in (4241, 4242) and sig == _signal.SIGSTOP:
             return
         if pid == 4243 and sig == _signal.SIGSTOP:
-            raise PermissionError(_errno.EPERM, "second stop denied")
+            raise PermissionError(_errno.EPERM, "last stop denied")
         if pid == 4242 and sig == _signal.SIGCONT and interrupt_rollback:
             raise KeyboardInterrupt("interrupted during rollback")
 
@@ -4610,7 +4637,6 @@ def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation
     import errno as errno_mod
 
     import simbox.turbo.freeze as turbo_freeze
-    import simbox.turbo.pool as turbo_pool
     from simbox.native.models import X86SimDevice
     from simbox.turbo.freeze import (
         MAX_FREEZE_JSON_DEPTH,
@@ -4629,17 +4655,10 @@ def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation
     fake_proc = tmp_path / "proc"
     my_uid = os.geteuid()
 
-    def _mk_proc(pid: int, *, uid: int = my_uid, start: int = 1000, uuid_env: str = udid_a) -> Path:
-        pdir = fake_proc / str(pid)
-        pdir.mkdir(parents=True, exist_ok=True)
-        (pdir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
-        (pdir / "stat").write_text(f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {start} 0 0\n")
-        (pdir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00")
-        (pdir / "environ").write_bytes(f"SIMULATOR_UDID={uuid_env}\x00".encode())
-        return pdir
+    sim_env = f"SIMULATOR_UDID={udid_a}\x00".encode()
 
-    _mk_proc(20001, start=1111)
-    p2_dir = _mk_proc(20002, start=2222)
+    _mk_proc(fake_proc, 20001, uid=my_uid, start=1111, env=sim_env)
+    p2_dir = _mk_proc(fake_proc, 20002, uid=my_uid, start=2222, env=sim_env)
     p2_status = p2_dir / "status"
 
     real_read_sysfs = turbo_freeze._read_bounded_sysfs_text
@@ -4701,7 +4720,7 @@ def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation
         "phone", ps_pids=[20001, 20002], proc_root=fake_proc, expected_uuid=udid_a
     ) == [(20001, 1111)]
 
-    _mk_proc(20003, uid=my_uid + 1, start=3333)
+    _mk_proc(fake_proc, 20003, uid=my_uid + 1, start=3333, env=sim_env)
     assert _discover_device_pids(
         "phone", ps_pids=[20001, 20003], proc_root=fake_proc, expected_uuid=udid_a
     ) == [(20001, 1111)]
@@ -4799,13 +4818,13 @@ def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation
         lambda *_a, **_kw: thaw_invoked.__setitem__(0, True) or True,
     )
     strict_called = [False]
-    real_strict_loads = turbo_pool.strict_json_loads
+    real_strict_loads = turbo_freeze._strict_json_loads
 
     def _spy_strict_loads(text: str) -> Any:
         strict_called[0] = True
         return real_strict_loads(text)
 
-    monkeypatch.setattr(turbo_pool, "strict_json_loads", _spy_strict_loads)
+    monkeypatch.setattr(turbo_freeze, "_strict_json_loads", _spy_strict_loads)
     client3._rollback_freeze(rb_rec, rb_state, saved=True, proc_root=None, cgroup_root=None)
     assert strict_called == [False]
     assert thaw_invoked == [False]
@@ -4813,13 +4832,13 @@ def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation
     # Direct RecursionError from strict_json_loads is also caught in the same branch.
     rb_state.write_text('{"device": "phone"}', encoding="utf-8")
     monkeypatch.setattr(
-        turbo_pool,
-        "strict_json_loads",
+        turbo_freeze,
+        "_strict_json_loads",
         lambda _text: (_ for _ in ()).throw(RecursionError("nested")),
     )
     client3._rollback_freeze(rb_rec, rb_state, saved=True, proc_root=None, cgroup_root=None)
     assert thaw_invoked == [False]
-    monkeypatch.setattr(turbo_pool, "strict_json_loads", real_strict_loads)
+    monkeypatch.setattr(turbo_freeze, "_strict_json_loads", real_strict_loads)
 
     # 4. Outside #1 (Turbo layer): pre-lock validation failure preserves last_thaw_left_running.
     client3.last_thaw_left_running = True
@@ -5028,19 +5047,12 @@ def test_round74_completion_marker_refreeze_multi_pid_ki_and_scan_cmdline_eio(
 
     monkeypatch.setattr(os, "kill", _fake_kill_r74)
 
-    def _mk_proc(pid: int, *, uid: int = my_uid, start: int = 1000) -> Path:
-        pdir = fake_proc / str(pid)
-        pdir.mkdir(parents=True, exist_ok=True)
-        (pdir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
-        (pdir / "stat").write_text(f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {start} 0 0\n")
-        (pdir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00")
-        (pdir / "environ").write_bytes(f"SIMULATOR_UDID={udid_a}\x00".encode())
-        return pdir
+    sim_env = f"SIMULATOR_UDID={udid_a}\x00".encode()
 
-    _mk_proc(20001, start=1111)
-    p2_dir = _mk_proc(20002, start=2222)
-    p3_foreign = _mk_proc(20003, uid=my_uid + 1, start=3333)
-    p4_exited = _mk_proc(20004, start=4444)
+    _mk_proc(fake_proc, 20001, uid=my_uid, start=1111, env=sim_env)
+    p2_dir = _mk_proc(fake_proc, 20002, uid=my_uid, start=2222, env=sim_env)
+    p3_foreign = _mk_proc(fake_proc, 20003, uid=my_uid + 1, start=3333, env=sim_env)
+    p4_exited = _mk_proc(fake_proc, 20004, uid=my_uid, start=4444, env=sim_env)
     (p4_exited / "cmdline").unlink()
 
     real_read_cmd = turbo_freeze._read_proc_cmdline_args
@@ -5113,18 +5125,9 @@ def test_round75_pinned_freeze_hidden_live_pid_and_retry_dir_sync(
     fake_proc = tmp_path / "proc-hidden"
     my_uid = os.geteuid()
 
-    def _mk_proc(pid: int, *, start: int = 1000) -> Path:
-        pdir = fake_proc / str(pid)
-        pdir.mkdir(parents=True, exist_ok=True)
-        (pdir / "status").write_text(
-            f"Name:\tx86sim\nUid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n"
-        )
-        (pdir / "stat").write_text(f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {start} 0 0\n")
-        (pdir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00")
-        (pdir / "environ").write_bytes(f"SIMULATOR_UDID={udid_a}\x00".encode())
-        return pdir
+    sim_env = f"SIMULATOR_UDID={udid_a}\x00".encode()
 
-    _mk_proc(30001, start=1111)
+    _mk_proc(fake_proc, 30001, uid=my_uid, start=1111, env=sim_env)
     # 30005 has readable /proc/<pid>/status proving foreign UID ownership.
     p5_foreign = fake_proc / "30005"
     p5_foreign.mkdir(parents=True, exist_ok=True)
@@ -5283,32 +5286,13 @@ def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_ear
     # --- 1. PRRT_kwDOWLcHvc7EKjNB: Same-UID status + denied kill(0) fails closed ---
     proc_perm = tmp_path / "proc-perm"
 
-    def _mk_proc(
-        root: Path,
-        pid: int,
-        *,
-        uid: int = my_uid,
-        start: int = 1000,
-        state: str = "S",
-        cmdline: bytes = b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00",
-        env: bytes | None = None,
-    ) -> Path:
-        pdir = root / str(pid)
-        pdir.mkdir(parents=True, exist_ok=True)
-        (pdir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
-        (pdir / "stat").write_text(
-            f"{pid} (x86sim) {state} " + " ".join(["0"] * 18) + f" {start} 0 0\n"
-        )
-        (pdir / "cmdline").write_bytes(cmdline)
-        if env is not None:
-            (pdir / "environ").write_bytes(env)
-        return pdir
+    sim_env = f"SIMULATOR_UDID={udid_a}\x00".encode()
 
-    _mk_proc(proc_perm, 40001, start=1111, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
-    _mk_proc(proc_perm, 40002, start=2222, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+    _mk_proc(proc_perm, 40001, uid=my_uid, start=1111, env=sim_env)
+    _mk_proc(proc_perm, 40002, uid=my_uid, start=2222, env=sim_env)
     proc_foreign = tmp_path / "proc-foreign"
-    _mk_proc(proc_foreign, 40001, start=1111, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
-    _mk_proc(proc_foreign, 40003, uid=my_uid + 1, start=3333)
+    _mk_proc(proc_foreign, 40001, uid=my_uid, start=1111, env=sim_env)
+    _mk_proc(proc_foreign, 40003, uid=my_uid + 1, start=3333, env=None)
     real_read_cmd = turbo_freeze._read_proc_cmdline_args
 
     for deny_errno in (errno_mod.EPERM, errno_mod.EACCES):
@@ -5347,10 +5331,12 @@ def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_ear
     # --- 2. r4923265777 (freeze.py:1546): Explicit ps_pids status/stat OSError + unrelated
     # cmdline + live kill(0) must fail closed under UUID pin ---
     proc_unmatched = tmp_path / "proc-unmatched"
-    _mk_proc(proc_unmatched, 41001, start=1111, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+    _mk_proc(proc_unmatched, 41001, uid=my_uid, start=1111, env=sim_env)
     p_unmatched = _mk_proc(
         proc_unmatched,
         41002,
+        uid=my_uid,
+        env=None,
         start=2222,
         cmdline=b"/usr/bin/sleep\x0060\x00",
     )
@@ -5386,7 +5372,7 @@ def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_ear
         (folder_a / "data").mkdir(parents=True)
         (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
         proc_dir = case_dir / "proc"
-        _mk_proc(proc_dir, 42001, start=100, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+        _mk_proc(proc_dir, 42001, uid=my_uid, start=100, env=sim_env)
 
         clock = [0.0]
         sig_log: list[tuple[int, int]] = []
@@ -5416,9 +5402,10 @@ def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_ear
                 _mk_proc(
                     proc_dir,
                     pid + 1,
+                    uid=my_uid,
                     start=st + 100,
                     state="T" if case == "already_stopped" else "S",
-                    env=f"SIMULATOR_UDID={udid_a}\x00".encode(),
+                    env=sim_env,
                 )
                 if case in {"unknown", "mismatch"}:
                     # One unverified sibling must veto the entire batch, including 42002.
@@ -5427,7 +5414,7 @@ def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_ear
                         if case == "unknown"
                         else b"SIMULATOR_UDID=22222222-aaaa-4bbb-8ccc-222222222222\x00"
                     )
-                    _mk_proc(proc_dir, 42003, start=300, env=env)
+                    _mk_proc(proc_dir, 42003, uid=my_uid, start=300, env=env)
                 elif case == "late_helper_no_name":
                     (proc_dir / "42002/cmdline").write_bytes(
                         b"/usr/bin/launchd_sim\x00--bootstrap\x00"
@@ -5444,9 +5431,12 @@ def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_ear
             mp.setattr(turbo_pool, "_open_verified_pidfd", _open_pidfd)
             mp.setattr(turbo_pool.signal, "pidfd_send_signal", _send_sig, raising=False)
             mp.setattr(client, "ps", lambda *_a, **_kw: {})
-            # Keep the retry-count and deadline cases independent of filesystem latency.
-            if case in {"storm", "deadline"}:
-                mp.setattr(turbo_pool.time, "monotonic", lambda: clock[0])
+
+            def advance(seconds: float) -> None:
+                clock[0] += seconds
+
+            mp.setattr(turbo_pool.time, "monotonic", lambda: clock[0])
+            mp.setattr(turbo_pool.time, "sleep", advance)
             state_file = paths.native_freeze_dir / "phone.json"
             if case in {"all_stopped", "late_sibling", "late_helper_no_name"}:
                 rec = client.freeze_device(
@@ -5515,14 +5505,14 @@ def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_ear
     (cg_leaf / "cgroup.procs").write_text("43001\n", encoding="utf-8")
     (cg_leaf / "cgroup.freeze").write_text("0\n", encoding="utf-8")
     (cg_leaf / "cgroup.events").write_text("populated 1\nfrozen 1\n", encoding="utf-8")
-    p_cg1 = _mk_proc(cg_proc, 43001, start=301, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+    p_cg1 = _mk_proc(cg_proc, 43001, uid=my_uid, start=301, env=sim_env)
     (p_cg1 / "cgroup").write_text("0::/simbox/x86sim-phone\n", encoding="utf-8")
     real_write_cg = turbo_pool._write_cgroup_freeze_value
 
     def _write_cg_then_spawn(freeze_file: Path, value: str, **kw: Any) -> tuple[int, int]:
         res = real_write_cg(freeze_file, value, **kw)
         if value == "1":
-            p_cg2 = _mk_proc(cg_proc, 43002, start=302, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+            p_cg2 = _mk_proc(cg_proc, 43002, uid=my_uid, start=302, env=sim_env)
             (p_cg2 / "cgroup").write_text("0::/simbox/other\n", encoding="utf-8")
         return res
 
@@ -5563,8 +5553,8 @@ def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_ear
     (cg_move_leaf / "cgroup.procs").write_text("43101\n43102\n", encoding="utf-8")
     (cg_move_leaf / "cgroup.freeze").write_text("0\n", encoding="utf-8")
     (cg_move_leaf / "cgroup.events").write_text("populated 1\nfrozen 1\n", encoding="utf-8")
-    p_mv1 = _mk_proc(cg_move_proc, 43101, start=311, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
-    p_mv2 = _mk_proc(cg_move_proc, 43102, start=312, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+    p_mv1 = _mk_proc(cg_move_proc, 43101, uid=my_uid, start=311, env=sim_env)
+    p_mv2 = _mk_proc(cg_move_proc, 43102, uid=my_uid, start=312, env=sim_env)
     (p_mv1 / "cgroup").write_text("0::/simbox/x86sim-phone\n", encoding="utf-8")
     (p_mv2 / "cgroup").write_text("0::/simbox/x86sim-phone\n", encoding="utf-8")
 
@@ -5692,34 +5682,15 @@ def test_round77_ps_bound_helpers_post_probe_membership_and_continuous_recovery_
     monkeypatch.setattr(os, "getpid", lambda: 99991)
     monkeypatch.setattr(os, "getppid", lambda: 99990)
 
-    def _mk_proc(
-        root: Path,
-        pid: int,
-        *,
-        start: int = 100,
-        state: str = "S",
-        cmdline: bytes = b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00",
-        env: bytes | None = None,
-    ) -> Path:
-        pdir = root / str(pid)
-        pdir.mkdir(parents=True, exist_ok=True)
-        (pdir / "status").write_text(
-            f"Name:\tx86sim\nUid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n"
-        )
-        (pdir / "stat").write_text(
-            f"{pid} (x86sim) {state} " + " ".join(["0"] * 18) + f" {start} 0 0\n"
-        )
-        (pdir / "cmdline").write_bytes(cmdline)
-        if env is not None:
-            (pdir / "environ").write_bytes(env)
-        return pdir
+    sim_env = f"SIMULATOR_UDID={udid_a}\x00".encode()
 
     # --- 1. PRRT_kwDOWLcHvc7ELDQl: Generation-bound ps evidence for name-less helpers ---
     proc_ps = tmp_path / "proc-ps-helper"
-    _mk_proc(proc_ps, 51001, start=101, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+    _mk_proc(proc_ps, 51001, uid=my_uid, start=101, env=sim_env)
     _mk_proc(
         proc_ps,
         51002,
+        uid=my_uid,
         start=202,
         cmdline=b"/usr/bin/launchd_sim\x00--bootstrap\x00",
         env=b"PATH=/usr/bin\x00",
@@ -5781,7 +5752,7 @@ def test_round77_ps_bound_helpers_post_probe_membership_and_continuous_recovery_
         (folder_a / "data").mkdir(parents=True)
         (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
         proc_dir = p_dir / "proc"
-        _mk_proc(proc_dir, 52001, start=101, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+        _mk_proc(proc_dir, 52001, uid=my_uid, start=101, env=sim_env)
 
         sig_log: list[tuple[int, int]] = []
         fd_map: dict[int, tuple[int, int]] = {}
@@ -5822,6 +5793,7 @@ def test_round77_ps_bound_helpers_post_probe_membership_and_continuous_recovery_
                 _mk_proc(
                     _pd,
                     52002,
+                    uid=my_uid,
                     start=202,
                     cmdline=b"/usr/bin/launchd_sim\x00--bootstrap\x00",
                     env=b"PATH=/usr/bin\x00",
@@ -6007,7 +5979,7 @@ def test_round77_ps_bound_helpers_post_probe_membership_and_continuous_recovery_
         (cg_ki_leaf / "cgroup.procs").write_text("54001\n", encoding="utf-8")
         (cg_ki_leaf / "cgroup.freeze").write_text("0\n", encoding="utf-8")
         (cg_ki_leaf / "cgroup.events").write_text("populated 1\nfrozen 1\n", encoding="utf-8")
-        p_cki = _mk_proc(cg_ki_proc, 54001, start=401)
+        p_cki = _mk_proc(cg_ki_proc, 54001, uid=my_uid, start=401, env=None)
         (p_cki / "cgroup").write_text("0::/simbox/x86sim-phone\n", encoding="utf-8")
 
         real_atomic_write = turbo_pool.atomic_write_json
@@ -6089,18 +6061,7 @@ def test_round78_fd_cleanup_cgroup_single_scope_and_refreeze_stopped_confirmatio
     monkeypatch.setattr(os, "getpid", lambda: 99991)
     monkeypatch.setattr(os, "getppid", lambda: 99990)
 
-    def _mk_proc(root: Path, pid: int, *, start: int, state: str = "T") -> Path:
-        pdir = root / str(pid)
-        pdir.mkdir(parents=True, exist_ok=True)
-        (pdir / "status").write_text(
-            f"Name:\tx86sim\nUid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n"
-        )
-        (pdir / "stat").write_text(
-            f"{pid} (x86sim) {state} " + " ".join(["0"] * 18) + f" {start} 0 0\n"
-        )
-        (pdir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00")
-        (pdir / "environ").write_bytes(f"SIMULATOR_UDID={udid_a}\x00".encode())
-        return pdir
+    sim_env = f"SIMULATOR_UDID={udid_a}\x00".encode()
 
     # --- 1a. PRRT_kwDOWLcHvc7ELbq1 & R79 PRRT_kwDOWLcHvc7ELuiS: Cgroup descriptor close
     # interrupted (pre-close & completed-close + reuse) reverts to "0" via identity-bound
@@ -6432,8 +6393,8 @@ def test_round78_fd_cleanup_cgroup_single_scope_and_refreeze_stopped_confirmatio
         pr_paths = SimboxPaths(home=pr_dir / "home")
         pr_paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
         pr_proc = pr_dir / "proc"
-        _mk_proc(pr_proc, 62001, start=701, state="T")
-        _mk_proc(pr_proc, 62002, start=702, state="T")
+        _mk_proc(pr_proc, 62001, uid=my_uid, start=701, env=sim_env, state="T")
+        _mk_proc(pr_proc, 62002, uid=my_uid, start=702, env=sim_env, state="T")
         rec_pr = FrozenDeviceRecord(
             device="phone",
             method="sigstop",
@@ -6505,12 +6466,12 @@ def test_round78_fd_cleanup_cgroup_single_scope_and_refreeze_stopped_confirmatio
             assert intents_pr
 
     # 3b. Unlink/invalidation rollback: PID stays running ('S') vs stops ('T') vs exits (ESRCH).
-    for unlink_mode in ("still_running", "stopped", "exited"):
+    for unlink_mode in ("still_running", "stopped", "exited", "interrupted_cleanup"):
         ul_dir = tmp_path / f"refreeze-unlink-{unlink_mode}"
         ul_paths = SimboxPaths(home=ul_dir / "home")
         ul_paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
         ul_proc = ul_dir / "proc"
-        _mk_proc(ul_proc, 63001, start=801, state="T")
+        _mk_proc(ul_proc, 63001, uid=my_uid, start=801, env=sim_env, state="T")
         rec_ul = FrozenDeviceRecord(
             device="phone",
             method="sigstop",
@@ -6551,7 +6512,7 @@ def test_round78_fd_cleanup_cgroup_single_scope_and_refreeze_stopped_confirmatio
                     f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {st} 0 0\n"
                 )
             elif sig == signal_mod.SIGSTOP:
-                if _mode == "stopped":
+                if _mode in {"stopped", "interrupted_cleanup"}:
                     (_proc / str(pid) / "stat").write_text(
                         f"{pid} (x86sim) T " + " ".join(["0"] * 18) + f" {st} 0 0\n"
                     )
@@ -6567,10 +6528,17 @@ def test_round78_fd_cleanup_cgroup_single_scope_and_refreeze_stopped_confirmatio
         orig_unlink = Path.unlink
 
         def _deny_ul_state(
-            self_p: Path, *a: Any, _st: Path = ul_state, _orig: Any = orig_unlink, **kw: Any
+            self_p: Path,
+            *a: Any,
+            _st: Path = ul_state,
+            _orig: Any = orig_unlink,
+            _mode: str = unlink_mode,
+            **kw: Any,
         ) -> None:
             if self_p == _st:
                 raise PermissionError(errno_mod.EACCES, "cannot unlink state")
+            if _mode == "interrupted_cleanup" and self_p in thaw_intent_paths(_st.parent, "phone"):
+                raise KeyboardInterrupt
             _orig(self_p, *a, **kw)
 
         real_refreeze_ul = turbo_pool._refreeze_resumed_pids_best_effort
@@ -6590,6 +6558,12 @@ def test_round78_fd_cleanup_cgroup_single_scope_and_refreeze_stopped_confirmatio
                 "_refreeze_resumed_pids_best_effort",
                 lambda *a, _rr=real_refreeze_ul, **kw: _rr(*a, wait_stopped_timeout=0.04, **kw),
             )
+            if unlink_mode == "interrupted_cleanup":
+                with pytest.raises(KeyboardInterrupt) as interrupted:
+                    ul_client.thaw_device("phone", proc_root=ul_proc)
+                assert getattr(interrupted.value, "thaw_left_running", None) is False
+                assert ul_client.last_thaw_left_running is False
+                continue
             with pytest.raises(IphoneBridgeError) as ul_err:
                 ul_client.thaw_device("phone", proc_root=ul_proc)
         intents_ul = [
@@ -6834,18 +6808,7 @@ for helper_kind in ("fd_slots", "tracked_handles", "pop_last"):
     # Verify original stat was captured so we know identity actually changed.
     assert (os.stat(rep_leaf).st_dev, os.stat(rep_leaf).st_ino) != (orig_st.st_dev, orig_st.st_ino)
 
-    def _mk_proc(root: Path, pid: int, *, start: int, state: str = "T") -> Path:
-        pdir = root / str(pid)
-        pdir.mkdir(parents=True, exist_ok=True)
-        (pdir / "status").write_text(
-            f"Name:\tx86sim\nUid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n"
-        )
-        (pdir / "stat").write_text(
-            f"{pid} (x86sim) {state} " + " ".join(["0"] * 18) + f" {start} 0 0\n"
-        )
-        (pdir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00")
-        (pdir / "environ").write_bytes(f"SIMULATOR_UDID={udid_a}\x00".encode())
-        return pdir
+    sim_env = f"SIMULATOR_UDID={udid_a}\x00".encode()
 
     # --- 3. PRRT_kwDOWLcHvc7ELuif (Major): Interrupt during uncertain recovery save ---
     for outer_revert_fails in (False, True):
@@ -6858,7 +6821,7 @@ for helper_kind in ("fd_slots", "tracked_handles", "pop_last"):
         (unc_leaf / "cgroup.procs").write_text("71001\n", encoding="utf-8")
         (unc_leaf / "cgroup.freeze").write_text("0\n", encoding="utf-8")
         (unc_leaf / "cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="utf-8")
-        p_unc = _mk_proc(unc_proc, 71001, start=711, state="S")
+        p_unc = _mk_proc(unc_proc, 71001, uid=my_uid, start=711, env=sim_env, state="S")
         (p_unc / "cgroup").write_text("0::/simbox/x86sim-phone\n", encoding="utf-8")
         leaf_st = os.stat(unc_leaf)
 
@@ -6933,8 +6896,8 @@ for helper_kind in ("fd_slots", "tracked_handles", "pop_last"):
         c_paths = SimboxPaths(home=c_dir / "home")
         c_paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
         c_proc = c_dir / "proc"
-        _mk_proc(c_proc, 72001, start=721, state="T")
-        _mk_proc(c_proc, 72002, start=722, state="T")
+        _mk_proc(c_proc, 72001, uid=my_uid, start=721, env=sim_env, state="T")
+        _mk_proc(c_proc, 72002, uid=my_uid, start=722, env=sim_env, state="T")
         c_rec = FrozenDeviceRecord(
             device="phone",
             method="sigstop",
@@ -7031,9 +6994,9 @@ for helper_kind in ("fd_slots", "tracked_handles", "pop_last"):
     r_paths = SimboxPaths(home=r_dir / "home")
     r_paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
     r_proc = r_dir / "proc"
-    _mk_proc(r_proc, 73001, start=731, state="T")
-    _mk_proc(r_proc, 73002, start=732, state="T")
-    _mk_proc(r_proc, 73003, start=733, state="T")
+    _mk_proc(r_proc, 73001, uid=my_uid, start=731, env=sim_env, state="T")
+    _mk_proc(r_proc, 73002, uid=my_uid, start=732, env=sim_env, state="T")
+    _mk_proc(r_proc, 73003, uid=my_uid, start=733, env=sim_env, state="T")
     r_rec = FrozenDeviceRecord(
         device="phone",
         method="sigstop",
@@ -7120,8 +7083,8 @@ for helper_kind in ("fd_slots", "tracked_handles", "pop_last"):
     s_paths = SimboxPaths(home=s_dir / "home")
     s_paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
     s_proc = s_dir / "proc"
-    _mk_proc(s_proc, 74001, start=741, state="T")
-    _mk_proc(s_proc, 74002, start=742, state="T")
+    _mk_proc(s_proc, 74001, uid=my_uid, start=741, env=sim_env, state="T")
+    _mk_proc(s_proc, 74002, uid=my_uid, start=742, env=sim_env, state="T")
     s_rec = FrozenDeviceRecord(
         device="phone",
         method="sigstop",
@@ -10496,33 +10459,12 @@ def test_x86sim_appimage_fuse_excluded_and_launchd_name_uuid_matched(
     monkeypatch.setattr(os, "getpid", lambda: 99991)
     monkeypatch.setattr(os, "getppid", lambda: 99990)
 
-    def _mk_proc(
-        pid: int,
-        *,
-        start: int,
-        cmdline: bytes,
-        env: bytes = b"",
-        cgroup: str | None = None,
-    ) -> None:
-        pdir = fake_proc / str(pid)
-        pdir.mkdir(parents=True, exist_ok=True)
-        (pdir / "status").write_text(
-            f"Name:\tx86sim\nUid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n",
-            encoding="utf-8",
-        )
-        (pdir / "stat").write_text(
-            f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {start} 0 0\n",
-            encoding="utf-8",
-        )
-        (pdir / "cmdline").write_bytes(cmdline)
-        (pdir / "environ").write_bytes(env)
-        if cgroup is not None:
-            (pdir / "cgroup").write_text(f"0::{cgroup}\n", encoding="utf-8")
-
     # AppImage squashfuse server sits in caller's cgroup with no UUID — must be excluded,
     # including when explicitly passed in ps_pids even if placed in the dedicated scope.
     _mk_proc(
+        fake_proc,
         70001,
+        uid=my_uid,
         start=100,
         cmdline=(
             b"/home/u/.local/share/simbox/engine/x86sim/releases/0.12.6/x86sim.AppImage\x00"
@@ -10533,7 +10475,9 @@ def test_x86sim_appimage_fuse_excluded_and_launchd_name_uuid_matched(
     )
     # Real iOS daemon carrying XPC_SIMULATOR_LAUNCHD_NAME + unrelated LaunchInstanceID.
     _mk_proc(
+        fake_proc,
         70002,
+        uid=my_uid,
         start=200,
         cmdline=b"/opt/x86sim/RuntimeRoot/System/Library/CoreServices/SpringBoard\x00",
         env=(
@@ -10633,34 +10577,11 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
         "matched_exited_before_scan": scope_a,
     }[case]
 
-    def _mk_proc(
-        pid: int,
-        *,
-        uid: int = my_uid,
-        start: int,
-        cmdline: bytes,
-        env: bytes = b"",
-        cgroup: str | None = None,
-    ) -> Path:
-        pdir = fake_proc / str(pid)
-        pdir.mkdir(parents=True, exist_ok=True)
-        (pdir / "status").write_text(
-            f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
-            encoding="utf-8",
-        )
-        (pdir / "stat").write_text(
-            f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {start} 0 0\n",
-            encoding="utf-8",
-        )
-        (pdir / "cmdline").write_bytes(cmdline)
-        (pdir / "environ").write_bytes(env)
-        if cgroup is not None:
-            (pdir / "cgroup").write_text(f"0::{cgroup}\n", encoding="utf-8")
-        return pdir
-
     # UUID-verified launchd_sim inside dedicated scope_a
     _mk_proc(
+        fake_proc,
         80010,
+        uid=my_uid,
         start=101,
         cmdline=b"/opt/x86sim/RuntimeRoot/sbin/launchd_sim\x00/var/device-a64-iphone18/plist\x00",
         env=f"SIMULATOR_UDID={udid_a}\x00".encode(),
@@ -10668,7 +10589,9 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
     )
     # Device-path helper (mtlvk) with no UUID in its own env/cmdline
     _mk_proc(
+        fake_proc,
         80020,
+        uid=my_uid,
         start=202,
         cmdline=b"/home/u/.local/share/x86sim/linux/mtlvk/target/release/mtlvk\x00/home/u/.local/share/x86sim/var/run-a64-iphone18/mtlvk.sock\x00",
         env=b"PATH=/usr/bin\x00",
@@ -10677,14 +10600,18 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
     if case == "unnamed_helper_in_scope":
         # Unnamed x86sim runtime helper in scope_a (included) vs another in an unrelated scope.
         _mk_proc(
+            fake_proc,
             80025,
+            uid=my_uid,
             start=250,
             cmdline=b"/opt/x86sim/linux/simaudio\x00--daemon\x00",
             env=b"PATH=/usr/bin\x00",
             cgroup=scope_a,
         )
         _mk_proc(
+            fake_proc,
             80026,
+            uid=my_uid,
             start=260,
             cmdline=b"/opt/x86sim/linux/simaudio\x00--other\x00",
             env=b"PATH=/usr/bin\x00",
@@ -10692,7 +10619,9 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
         )
     elif case == "poisoned_uuid":
         _mk_proc(
+            fake_proc,
             80030,
+            uid=my_uid,
             start=303,
             cmdline=b"/usr/bin/helper\x00",
             env=f"SIMULATOR_UDID={udid_b}\x00".encode(),
@@ -10700,16 +10629,20 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
         )
     elif case == "poisoned_uid":
         _mk_proc(
+            fake_proc,
             80030,
             uid=my_uid + 1,
+            env=b"",
             start=303,
             cmdline=b"/usr/bin/helper\x00",
             cgroup=scope_a,
         )
     elif case == "unreadable_cgroup_live":
         _mk_proc(
+            fake_proc,
             80030,
             uid=my_uid + 1,
+            env=b"",
             start=303,
             cmdline=b"/usr/bin/helper\x00",
             cgroup=None,
@@ -10721,7 +10654,10 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
         )
     elif case == "unreadable_environ_live":
         _mk_proc(
+            fake_proc,
             80030,
+            uid=my_uid,
+            env=b"",
             start=303,
             cmdline=b"/usr/bin/helper\x00",
             cgroup=scope_a,
