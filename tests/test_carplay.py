@@ -22,13 +22,17 @@ from simbox.carplay.backends import (
 )
 from simbox.carplay.http import serve_carplay_http
 from simbox.carplay.linux import (
+    LinuxCarPlayInputs,
     accept_carplay_frame,
     dyld_insert_libraries,
+    guest_spawn,
     guest_spawn_argv,
     holder_bind_argv,
     library_supports_carplay,
     linux_display_profile,
     missing_condition,
+    require_scale2_mode,
+    source_supports_scale2,
     write_stark_config,
 )
 from simbox.carplay.mcp import call_tool
@@ -277,6 +281,57 @@ def test_guest_commands_use_spawn_and_holder_binds(tmp_path: Path) -> None:
     assert library_supports_carplay(library) is not None
     library.write_bytes(b"PurpleTVOut and simfb-power-tvout")
     assert library_supports_carplay(library) is None
+    source = tmp_path / "simfb.c"
+    source.write_text("PurpleTVOut\nsimfb-power-tvout\n", encoding="utf-8")
+    assert source_supports_scale2(source) is not None
+    source.write_text(
+        "if (disp_of(d)->type == 1) scale = 2;\nsimfb-power-tvout\n",
+        encoding="utf-8",
+    )
+    assert source_supports_scale2(source) is None
+
+
+def test_silent_spawn_succeeds_and_stale_scale2_log_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_run(cmd: list[str], **kwargs: object) -> object:
+        del kwargs
+        assert cmd[3] == "spawn"
+        return CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("simbox.carplay.linux.run_argv", fake_run)
+    assert guest_spawn(Path("/usr/bin/x86sim"), "carplay-exp-272", ["/usr/bin/true"]) == ""
+    with pytest.raises(CarPlayError, match="cannot attach") as silent:
+        guest_spawn(
+            Path("/usr/bin/x86sim"),
+            "carplay-exp-272",
+            ["launchctl", "getenv", "X86SIM_A64_DYLD_INSERT_LIBRARIES"],
+            require_output=True,
+        )
+    assert silent.value.hint is not None and "no result" in silent.value.hint
+
+    log = tmp_path / "mode.log"
+    log.write_text("PurpleTVOut 360x240@2x\n", encoding="utf-8")
+    before = (log.stat().st_size, log.stat().st_mtime_ns)
+    inputs = LinuxCarPlayInputs(
+        None,
+        None,
+        None,
+        None,
+        None,
+        "carplay-exp-272",
+        None,
+        None,
+        None,
+        2,
+        None,
+        None,
+        log,
+        None,
+    )
+    with pytest.raises(CarPlayError, match="cannot attach") as stale:
+        require_scale2_mode(inputs, before)
+    assert stale.value.hint is not None and "scale 2" in stale.value.hint
 
 
 def test_review_rejects_black_frame_and_view_does_not_invent_one(tmp_path: Path) -> None:
