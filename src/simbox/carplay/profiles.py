@@ -16,6 +16,7 @@ DEFAULT_APP_ID = "charge-a-smile"
 
 _BUILTIN_DISPLAYS: tuple[DisplayProfile, ...] = (
     DisplayProfile("default", 800, 480, 2, "CarPlay default"),
+    DisplayProfile("ios27", 720, 480, 2, "iOS 27 TVOut"),
     DisplayProfile("compact", 748, 456, 2, "CarPlay minimum"),
     DisplayProfile("portrait", 768, 1024, 2, "CarPlay portrait"),
     DisplayProfile("wide", 1920, 720, 3, "CarPlay high resolution"),

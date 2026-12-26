@@ -21,6 +21,13 @@ from simbox.carplay.backends import (
     select_backend,
 )
 from simbox.carplay.http import serve_carplay_http
+from simbox.carplay.linux import (
+    accept_carplay_frame,
+    dyld_insert_libraries,
+    linux_display_profile,
+    missing_condition,
+    write_stark_config,
+)
 from simbox.carplay.models import (
     AppProfile,
     BackendCapabilities,
@@ -172,6 +179,82 @@ def test_enable_and_screenshot_fail_without_a_carplay_display(
     manager.stop(record.session_id, lease_token=record.lease_token)
 
 
+def _varied_png(path: Path, width: int, height: int) -> None:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        for x in range(width):
+            rows.extend(((x * 3) % 256, (y * 5) % 256, (x + y) % 256))
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def test_linux_frame_checks_reject_phone_black_empty_and_flat_png(tmp_path: Path) -> None:
+    phone = tmp_path / "phone.png"
+    phone.write_bytes(_png_bytes(1179, 2556))
+    with pytest.raises(CarPlayError, match="not the iOS 27 TVOut size"):
+        accept_carplay_frame(phone, display_id="2")
+
+    flat = tmp_path / "flat.png"
+    flat.write_bytes(_png_bytes(720, 480))
+    with pytest.raises(CarPlayError, match="no CarPlay content"):
+        accept_carplay_frame(flat, display_id="2")
+
+    black = tmp_path / "black.png"
+    _varied_png(black, 720, 480)
+    black.write_bytes(_solid_png(720, 480, 0, 0, 0))
+    with pytest.raises(CarPlayError, match="black frame"):
+        accept_carplay_frame(black, display_id="2")
+
+    empty = tmp_path / "empty.png"
+    empty.write_bytes(b"")
+    with pytest.raises(CarPlayError, match="empty buffer"):
+        accept_carplay_frame(empty, display_id="2")
+
+    same = tmp_path / "same.png"
+    _varied_png(same, 720, 480)
+    with pytest.raises(CarPlayError, match="matches the phone screen"):
+        accept_carplay_frame(same, display_id="2", phone_png=same)
+
+    with pytest.raises(CarPlayError, match="display 2"):
+        accept_carplay_frame(same, display_id="1")
+
+    # A varied 720x480 fixture can pass the checker. It is not a live CarPlay frame.
+    accept_carplay_frame(same, display_id="2", phone_png=phone)
+
+
+def test_linux_start_path_names_the_missing_condition_and_keeps_scale_2(
+    paths: SimboxPaths, tmp_path: Path
+) -> None:
+    del paths
+    missing = missing_condition()
+    assert missing is not None
+    assert "x86sim" in missing or "condition" in missing
+    chosen = linux_display_profile(get_display_profile("default"))
+    assert (chosen.width, chosen.height, chosen.scale) == (720, 480, 2)
+    data = tmp_path / "device"
+    data.mkdir()
+    plist = write_stark_config(data, get_display_profile("default"))
+    text = plist.read_text(encoding="utf-8")
+    assert "<integer>720</integer>" in text
+    assert "<integer>480</integer>" in text
+    assert "<real>2.0</real>" in text
+    assert "SIMULATOR_MAINSCREEN_SCALE" not in text
+    joined = dyld_insert_libraries(
+        "libsimshim.dylib:libsimaudio.dylib", Path("/tmp/carplay-shim.dylib")
+    )
+    assert joined.startswith("libsimshim.dylib:libsimaudio.dylib:")
+    assert joined.endswith("carplay-shim.dylib")
+
+
 def test_cli_json_and_http_report_the_same_attach_failure(
     paths: SimboxPaths, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -219,6 +302,21 @@ def test_cli_json_and_http_report_the_same_attach_failure(
 def test_http_refuses_non_loopback_bind(paths: SimboxPaths) -> None:
     with pytest.raises(CarPlayError, match="loopback"):
         serve_carplay_http(host="0.0.0.0", port=8765, paths=paths)
+
+
+def _solid_png(width: int, height: int, red: int, green: int, blue: int) -> bytes:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    pixel = bytes((red, green, blue))
+    raw = b"".join(b"\x00" + (pixel * width) for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
 
 
 def _png_bytes(width: int = 800, height: int = 480) -> bytes:

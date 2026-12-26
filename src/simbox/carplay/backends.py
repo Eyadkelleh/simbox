@@ -10,6 +10,11 @@ import time
 from pathlib import Path
 
 from simbox._png import parse_and_validate_png_file
+from simbox.carplay.linux import (
+    capture_linux_carplay,
+    enable_linux_carplay,
+    missing_condition,
+)
 from simbox.carplay.models import (
     AppProfile,
     BackendCapabilities,
@@ -20,15 +25,15 @@ from simbox.carplay.models import (
 from simbox.carplay.protocol import CarPlayBackend
 from simbox.core.subproc import run_argv
 from simbox.errors import CarPlayError, SubprocessError
-from simbox.paths import find_x86sim_binary
 
 _UDID_RE = re.compile(
     r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z"
 )
 
 _LINUX_REASON = (
-    "x86Sim exposes one built-in display. set_carplay_state returns ENOTSUP, "
-    "and simfb does not create CarPlay or other external displays."
+    "Linux CarPlay uses the iOS 27 TVOut path: display 2 at 720x480 and scale 2, "
+    "carkitd, CarPlayApp with the appearancePreference shim, a private cache copy, "
+    "and display 2 powered on while the dashboard is up."
 )
 _MAC_MISSING = "Mac CarPlay needs Darwin, Xcode simctl, and a booted iOS Simulator."
 _BACKENDS: dict[str, CarPlayBackend] = {}
@@ -39,20 +44,29 @@ def _unavailable(name: str, reason: str) -> BackendCapabilities:
 
 
 class LinuxX86SimBackend:
-    """Linux x86Sim adapter. Reports the CarPlay gap and never invents a frame."""
+    """Linux x86Sim adapter for the proven TVOut CarPlay path."""
 
     name = "linux-x86sim"
 
     def probe(self) -> BackendCapabilities:
-        binary = find_x86sim_binary()
-        reason = _LINUX_REASON
-        if binary is None:
-            reason = f"{_LINUX_REASON} No x86sim binary is installed on this host."
-        return BackendCapabilities(self.name, True, False, False, False, reason)
+        missing = missing_condition()
+        ready = missing is None
+        reason = _LINUX_REASON if ready else f"{_LINUX_REASON} Cannot apply: {missing}."
+        return BackendCapabilities(
+            self.name,
+            True,
+            ready,
+            ready,
+            False,
+            reason,
+            ((720, 480), (800, 480)),
+        )
 
     def list_displays(self, session: SessionRecord) -> list[CarPlayDisplay]:
         del session
-        return []
+        if missing_condition() is not None:
+            return []
+        return [CarPlayDisplay("2", "TVOut", "tvOut", 720, 480, 2)]
 
     def enable(
         self,
@@ -60,22 +74,18 @@ class LinuxX86SimBackend:
         display: DisplayProfile,
         app: AppProfile,
     ) -> CarPlayDisplay:
-        del session, display, app
-        raise CarPlayError(
-            "linux-x86sim cannot attach a CarPlay display",
-            hint=_LINUX_REASON,
-        )
+        del app
+        return enable_linux_carplay(session, display)
 
     def capture(self, session: SessionRecord, dest: Path) -> Path:
-        del session, dest
-        raise CarPlayError(
-            "linux-x86sim cannot capture a CarPlay display",
-            hint=_LINUX_REASON,
-        )
+        return capture_linux_carplay(session, dest)
 
     def tap(self, session: SessionRecord, x: float, y: float) -> None:
         del session, x, y
-        raise CarPlayError("linux-x86sim cannot tap a CarPlay display", hint=_LINUX_REASON)
+        raise CarPlayError(
+            "linux-x86sim cannot tap a CarPlay display",
+            hint="The proven Linux frame path does not yet include CarPlay HID.",
+        )
 
 
 class MacSimBackend:
