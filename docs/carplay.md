@@ -32,7 +32,9 @@ On iOS 27, Linux TVOut uses 720×480 at scale 2 (360×240 points). Scale 3 makes
 
 - **Linux x86Sim.** Stock `simfb` still creates integrated displays only. The backend applies the proven path only when these host inputs exist: `SIMBOX_CARPLAY_SIMFB` (TVOut framebuffer that creates display 2 and sets preferred scale 2), `SIMBOX_CARPLAY_SHIM` (loaded through `X86SIM_A64_DYLD_INSERT_LIBRARIES` after `libsimshim` and `libsimaudio`), `SIMBOX_CARPLAY_CACHE` (a private shared-cache copy; the installed cache is not patched), `SIMBOX_CARPLAY_DEVICE`, `SIMBOX_CARPLAY_DATA`, `SIMBOX_CARPLAY_RING`, and `SIMBOX_CARPLAY_POWER_DIR`. A captured frame is accepted only from display 2, at 720×480, different from the phone screen, and with CarPlay content. A phone screenshot, black frame, empty buffer, or flat synthetic PNG fails. This development host has no x86Sim runtime, so enable still fails and names the missing condition. Tap stays unavailable because CarPlay HID was not part of the proven frame path.
 - **Mac iOS Simulator.** `mac-sim` enumerates connected screens with `simctl io enumerate`. If CarPlay is not connected, it tries `simctl io <udid> screenConfig --display=<id> power on`, then Simulator's I/O → External Displays → CarPlay through `osascript` (Accessibility required), which is the same menu path `serve-carplay` uses. Capture uses `simctl io screenshot` and writes a validated PNG. `simctl` has no public `enable-carplay` verb. Xcode 27 Device Hub has no Simulator I/O menu; Apple's current CarPlay Simulator docs describe a physical iPhone. This Linux host cannot produce a live CarPlay PNG.
-- **MCP.** There is no CarPlay MCP tool yet. Agents should use the CLI with `--json` or the HTTP API below.
+- **Browser view.** `simbox carplay serve` also serves `/view`. The page shows `phone.png` and `carplay.png` from the session workdir after the lease is entered. A missing file stays empty. The view does not invent a frame.
+- **MCP.** `simbox carplay mcp` serves CarPlay tools on stdio. Status, enable, screenshot, review, and stop require the lease token.
+- **Review.** `simbox carplay review SESSION --lease TOKEN` reports whether the stored frame is display 2, 720×480, different from the phone, and not black, empty, or flat.
 
 ## How the pieces fit
 
@@ -63,7 +65,7 @@ simbox carplay stop SESSION --lease TOKEN
 simbox carplay serve --host 127.0.0.1 --port 8765
 ```
 
-`enable` is the attach step. `start` only reserves isolation. On this Linux host, `enable` fails until a backend can attach a CarPlay display.
+`enable` is the attach step. `start` only reserves isolation. On a Linux host that cannot apply the proven conditions, `enable` fails and names the missing condition.
 
 ## HTTP for agents
 
@@ -132,10 +134,10 @@ Then pass `--app my-app` or `--display dash`.
 
 ## Not yet possible
 
-- A live CarPlay framebuffer on Linux x86Sim.
-- A live CarPlay PNG from this Linux environment.
+- A live CarPlay PNG from the Linux host that prepared this change. That host had no x86Sim runtime.
+- Linux CarPlay tap, until HID is proven.
 - A public `simctl` verb whose only job is “enable CarPlay”.
 - Xcode 27 Device Hub CarPlay for a simulated iPhone.
-- Dual phone + CarPlay streaming in the Simbox console.
-- Black-frame recovery, visual baselines, and CarPlay MCP tools.
-- Shipping Apple simulator binaries, entitlements, or CarPlay frameworks. Those stay on the host that already has them.
+- Shipping Apple simulator binaries, entitlements, shared caches, or CarPlay frameworks. Those stay on the host that already has them.
+
+Linux enable bind-mounts `SIMBOX_CARPLAY_SIMFB` over `SIMBOX_CARPLAY_SIMFB_TARGET` and the private cache copy over `SIMBOX_CARPLAY_INSTALLED_CACHE`, using `nsenter` into `SIMBOX_CARPLAY_HOLDER_PID`. Guest commands use `x86sim --phone DEVICE spawn ...`. The framebuffer library must contain `PurpleTVOut` and `simfb-power-tvout`, and the mode log must show `360x240@2x`.

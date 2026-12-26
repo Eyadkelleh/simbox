@@ -8,6 +8,7 @@ from typing import Any
 
 from simbox.carplay.backends import list_backends
 from simbox.carplay.profiles import load_app_profiles, load_display_profiles
+from simbox.carplay.review import review_frame
 from simbox.carplay.sessions import SessionManager
 from simbox.cli.common import print_json, resolve_attr
 from simbox.errors import CarPlayError
@@ -84,6 +85,17 @@ def register_carplay_parsers(
     )
     serve.add_argument("--host", default="127.0.0.1", help="Loopback bind address.")
     serve.add_argument("--port", type=int, default=8765, help="HTTP port.")
+    review = sub.add_parser(
+        "review", parents=[json_parent], help="Review the session CarPlay frame."
+    )
+    review.add_argument("session_id", help="Session id from simbox carplay start.")
+    review.add_argument("--lease", required=True, help="Lease token returned at session start.")
+    sub.add_parser(
+        "view",
+        parents=[json_parent],
+        help="Print the loopback phone and CarPlay view URL.",
+    )
+    sub.add_parser("mcp", parents=[json_parent], help="Serve CarPlay MCP tools on stdio.")
 
 
 def handle_carplay_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
@@ -162,6 +174,24 @@ def handle_carplay_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             print_json({"ok": True})
         else:
             print("stopped")
+        return 0
+    if cmd == "review":
+        record = manager.get(args.session_id, lease_token=args.lease)
+        workdir = Path(record.workdir)
+        phone = workdir / "phone.png"
+        report = review_frame(
+            workdir / "carplay.png",
+            phone_png=phone if phone.is_file() else None,
+        )
+        print_json(report)
+        return 0 if report["accepted"] else 1
+    if cmd == "view":
+        print("http://127.0.0.1:8765/view")
+        return 0
+    if cmd == "mcp":
+        if args.json:
+            raise CarPlayError("simbox carplay mcp does not support --json")
+        resolve_attr("serve_carplay_mcp")(paths=paths)
         return 0
     if cmd == "serve":
         if args.json:

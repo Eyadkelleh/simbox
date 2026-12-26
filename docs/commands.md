@@ -1845,6 +1845,21 @@ Serve the loopback CarPlay HTTP API.
 - `--host` `HOST`: Loopback bind address.
 - `--port` `PORT`: HTTP port.
 
+#### `simbox carplay review`
+
+Review the session CarPlay frame.
+
+- `session_id`: Session id from simbox carplay start.
+- `--lease` `LEASE` (required): Lease token returned at session start.
+
+#### `simbox carplay view`
+
+Print the loopback phone and CarPlay view URL.
+
+#### `simbox carplay mcp`
+
+Serve CarPlay MCP tools on stdio.
+
 ## macOS virtual machines
 
 ### simbox vm

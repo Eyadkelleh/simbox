@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **CarPlay session contract.** `simbox carplay` starts isolated sessions with leases, ports, and display/app profiles, including Charge a Smile and the 800×480 default size. Session reads and changes require the lease token. On a Mac, `mac-sim` can enable the external display and capture with `simctl`. Linux x86Sim still cannot attach a CarPlay display, and those commands fail instead of inventing a frame. See [CarPlay sessions](docs/carplay.md).
+- **CarPlay session contract.** `simbox carplay` starts isolated sessions with leases, ports, and display/app profiles, including Charge a Smile and the 800×480 default size. Session reads and changes require the lease token. On a Mac, `mac-sim` can enable the external display and capture with `simctl`. Linux attach uses the iOS 27 TVOut path when the host can bind a scale-2 framebuffer and a private cache copy; otherwise enable names the missing condition and writes no frame. This changelog does not claim a live Linux capture from the host that prepared the change. See [CarPlay sessions](docs/carplay.md).
 
 ### Removed
 

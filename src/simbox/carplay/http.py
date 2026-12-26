@@ -11,7 +11,9 @@ from urllib.parse import urlparse
 
 from simbox.carplay.backends import list_backends
 from simbox.carplay.profiles import load_app_profiles, load_display_profiles
+from simbox.carplay.review import review_frame
 from simbox.carplay.sessions import SessionManager
+from simbox.carplay.view import VIEW_HTML
 from simbox.core.validate import strict_json_loads
 from simbox.errors import CarPlayError, SimboxError
 from simbox.paths import SimboxPaths
@@ -76,6 +78,14 @@ class CarPlayHandler(BaseHTTPRequestHandler):
 
     def _route(self, method: str, path: str) -> None:
         manager = self.manager
+        if method == "GET" and path in {"/", "/view"}:
+            html = VIEW_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
         if method == "GET" and path == "/v1/health":
             self._send(200, {"ok": True, "service": "simbox-carplay"})
             return
@@ -143,6 +153,33 @@ class CarPlayHandler(BaseHTTPRequestHandler):
                 raise CarPlayError("Screenshot path must stay inside the session workdir")
             written = manager.capture(session_id, resolved, lease_token=token)
             self._send(200, {"ok": True, "path": str(written)})
+            return
+        if method == "GET" and action in {"carplay.png", "phone.png"}:
+            record = manager.get(session_id, lease_token=token)
+            frame = Path(record.workdir).resolve() / action
+            if not frame.is_file():
+                raise CarPlayError(f"No {action} frame is stored for this session")
+            png = frame.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(png)))
+            self.end_headers()
+            self.wfile.write(png)
+            return
+        if method == "POST" and action == "review":
+            record = manager.get(session_id, lease_token=token)
+            workdir = Path(record.workdir)
+            phone = workdir / "phone.png"
+            self._send(
+                200,
+                {
+                    "ok": True,
+                    "review": review_frame(
+                        workdir / "carplay.png",
+                        phone_png=phone if phone.is_file() else None,
+                    ),
+                },
+            )
             return
         if method == "POST" and action == "tap":
             body = self._read_json()

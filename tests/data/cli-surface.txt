@@ -1658,6 +1658,9 @@ simbox carplay: subcommand stop "Stop a CarPlay session and release its port and
 simbox carplay: subcommand screenshot "Capture the session CarPlay display."
 simbox carplay: subcommand tap "Tap the session CarPlay display."
 simbox carplay: subcommand serve "Serve the loopback CarPlay HTTP API."
+simbox carplay: subcommand review "Review the session CarPlay frame."
+simbox carplay: subcommand view "Print the loopback phone and CarPlay view URL."
+simbox carplay: subcommand mcp "Serve CarPlay MCP tools on stdio."
 # simbox carplay backends
 simbox carplay backends: class = "_SimboxArgumentParser"
 simbox carplay backends: exits_on_error = true
@@ -1769,6 +1772,35 @@ simbox carplay serve: -h/--help {"action": "Help", "dest": "help", "default": "'
 simbox carplay serve: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
 simbox carplay serve: --host {"action": "Store", "dest": "host", "default": "'127.0.0.1'", "help": "Loopback bind address."}
 simbox carplay serve: --port {"action": "Store", "dest": "port", "default": "8765", "type": "int", "help": "HTTP port."}
+# simbox carplay review
+simbox carplay review: class = "_SimboxArgumentParser"
+simbox carplay review: exits_on_error = true
+simbox carplay review: prog = "simbox carplay review"
+simbox carplay review: formatter = "HelpFormatter"
+simbox carplay review: abbreviations = true
+simbox carplay review: prefix = "-"
+simbox carplay review: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay review: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
+simbox carplay review: session_id {"action": "Store", "dest": "session_id", "default": "None", "required": true, "help": "Session id from simbox carplay start."}
+simbox carplay review: --lease {"action": "Store", "dest": "lease", "default": "None", "required": true, "help": "Lease token returned at session start."}
+# simbox carplay view
+simbox carplay view: class = "_SimboxArgumentParser"
+simbox carplay view: exits_on_error = true
+simbox carplay view: prog = "simbox carplay view"
+simbox carplay view: formatter = "HelpFormatter"
+simbox carplay view: abbreviations = true
+simbox carplay view: prefix = "-"
+simbox carplay view: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay view: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
+# simbox carplay mcp
+simbox carplay mcp: class = "_SimboxArgumentParser"
+simbox carplay mcp: exits_on_error = true
+simbox carplay mcp: prog = "simbox carplay mcp"
+simbox carplay mcp: formatter = "HelpFormatter"
+simbox carplay mcp: abbreviations = true
+simbox carplay mcp: prefix = "-"
+simbox carplay mcp: -h/--help {"action": "Help", "dest": "help", "default": "'==SUPPRESS=='", "help": "show this help message and exit"}
+simbox carplay mcp: --json {"action": "StoreTrue", "dest": "json", "const": "True", "default": "False", "help": "Output JSON."}
 # simbox host
 simbox host: class = "_SimboxArgumentParser"
 simbox host: exits_on_error = true

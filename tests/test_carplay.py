@@ -24,10 +24,14 @@ from simbox.carplay.http import serve_carplay_http
 from simbox.carplay.linux import (
     accept_carplay_frame,
     dyld_insert_libraries,
+    guest_spawn_argv,
+    holder_bind_argv,
+    library_supports_carplay,
     linux_display_profile,
     missing_condition,
     write_stark_config,
 )
+from simbox.carplay.mcp import call_tool
 from simbox.carplay.models import (
     AppProfile,
     BackendCapabilities,
@@ -41,7 +45,9 @@ from simbox.carplay.profiles import (
     load_app_profiles,
     load_display_profiles,
 )
+from simbox.carplay.review import review_frame
 from simbox.carplay.sessions import SessionManager
+from simbox.carplay.view import VIEW_HTML
 from simbox.cli.app import main
 from simbox.errors import CarPlayError
 from simbox.paths import SimboxPaths
@@ -253,6 +259,54 @@ def test_linux_start_path_names_the_missing_condition_and_keeps_scale_2(
     )
     assert joined.startswith("libsimshim.dylib:libsimaudio.dylib:")
     assert joined.endswith("carplay-shim.dylib")
+
+
+def test_guest_commands_use_spawn_and_holder_binds(tmp_path: Path) -> None:
+    argv = guest_spawn_argv(
+        Path("/usr/bin/x86sim"),
+        "carplay-exp-272",
+        ["launchctl", "print", "user/0/com.apple.CarPlayApp"],
+    )
+    assert argv[3] == "spawn"
+    assert "raw" not in argv
+    bind = holder_bind_argv(42, tmp_path / "simfb", tmp_path / "SimFramebuffer")
+    assert bind[:2] == ["nsenter", "--mount=/proc/42/ns/mnt"]
+    assert "unshare" not in bind
+    library = tmp_path / "simfb"
+    library.write_bytes(b"stock framebuffer")
+    assert library_supports_carplay(library) is not None
+    library.write_bytes(b"PurpleTVOut and simfb-power-tvout")
+    assert library_supports_carplay(library) is None
+
+
+def test_review_rejects_black_frame_and_view_does_not_invent_one(tmp_path: Path) -> None:
+    black = tmp_path / "carplay.png"
+    black.write_bytes(_solid_png(720, 480, 0, 0, 0))
+    report = review_frame(black)
+    assert report["accepted"] is False
+    assert report["black_frame"] is True
+    assert "Phone and CarPlay" in VIEW_HTML
+    assert "does not invent" in VIEW_HTML
+
+
+def test_mcp_status_requires_the_lease(paths: SimboxPaths) -> None:
+    manager = SessionManager(paths)
+    started = call_tool("carplay_start", {}, manager)
+    payload = json.loads(started["content"][0]["text"])
+    session_id = payload["session"]["session_id"]
+    with pytest.raises(CarPlayError, match="lease"):
+        call_tool("carplay_status", {"session_id": session_id, "lease": ""}, manager)
+    ok = call_tool(
+        "carplay_status",
+        {"session_id": session_id, "lease": payload["session"]["lease_token"]},
+        manager,
+    )
+    assert session_id in ok["content"][0]["text"]
+    call_tool(
+        "carplay_stop",
+        {"session_id": session_id, "lease": payload["session"]["lease_token"]},
+        manager,
+    )
 
 
 def test_cli_json_and_http_report_the_same_attach_failure(

@@ -38,6 +38,13 @@ _DATA_ENV = "SIMBOX_CARPLAY_DATA"
 _RING_ENV = "SIMBOX_CARPLAY_RING"
 _POWER_ENV = "SIMBOX_CARPLAY_POWER_DIR"
 _SCALE_ENV = "SIMBOX_CARPLAY_TVOUT_SCALE"
+_HOLDER_ENV = "SIMBOX_CARPLAY_HOLDER_PID"
+_SIMFB_TARGET_ENV = "SIMBOX_CARPLAY_SIMFB_TARGET"
+_MODE_LOG_ENV = "SIMBOX_CARPLAY_MODE_LOG"
+_POWER_TRIGGER = b"simfb-power-tvout"
+_TVOUT_NAME = b"PurpleTVOut"
+_SCALE2_MODE = "360x240@2x"
+_SCALE3_MODE = "240x160@3x"
 
 
 @dataclass(frozen=True)
@@ -54,6 +61,9 @@ class LinuxCarPlayInputs:
     ring: Path | None
     power_dir: Path | None
     tvout_scale: int
+    holder_pid: int | None
+    simfb_target: Path | None
+    mode_log: Path | None
 
 
 def _env_path(name: str) -> Path | None:
@@ -82,7 +92,41 @@ def load_inputs() -> LinuxCarPlayInputs:
         ring=_env_path(_RING_ENV),
         power_dir=_env_path(_POWER_ENV),
         tvout_scale=scale,
+        holder_pid=_holder_pid(),
+        simfb_target=_env_path(_SIMFB_TARGET_ENV),
+        mode_log=_configured_path(_MODE_LOG_ENV),
     )
+
+
+def _configured_path(name: str) -> Path | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw or "\x00" in raw:
+        return None
+    return Path(raw)
+
+
+def _holder_pid() -> int | None:
+    raw = os.environ.get(_HOLDER_ENV, "").strip()
+    if not raw.isdigit():
+        return None
+    pid = int(raw)
+    return pid if pid > 1 else None
+
+
+def library_supports_carplay(path: Path) -> str | None:
+    """Return why a framebuffer library cannot run the proven TVOut path."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return "condition 1: the TVOut framebuffer library could not be read"
+    if _TVOUT_NAME not in data:
+        return "condition 1: the supplied framebuffer does not create PurpleTVOut display 2"
+    if _POWER_TRIGGER not in data:
+        return (
+            "condition 4: the supplied framebuffer has no simfb-power-tvout trigger, "
+            "so display 2 cannot be turned on"
+        )
+    return None
 
 
 def missing_condition(inputs: LinuxCarPlayInputs | None = None) -> str | None:
@@ -94,6 +138,19 @@ def missing_condition(inputs: LinuxCarPlayInputs | None = None) -> str | None:
         return (
             "condition 1: stock simfb keeps only integrated displays; "
             f"set {_SIMFB_ENV} to a TVOut framebuffer that creates display 2"
+        )
+    library_gap = library_supports_carplay(item.simfb)
+    if library_gap is not None:
+        return library_gap
+    if item.simfb_target is None:
+        return (
+            "condition 1: the TVOut framebuffer must be bind-mounted over SimFramebuffer "
+            f"inside the Darling holder mount namespace; set {_SIMFB_TARGET_ENV}"
+        )
+    if item.holder_pid is None:
+        return (
+            "condition 1: bind mounts must enter the Darling userns holder; "
+            f"set {_HOLDER_ENV}. A bind in a new unshare namespace is not visible to the guest"
         )
     if item.shim is None or not item.shim.is_file():
         return (
@@ -120,6 +177,16 @@ def missing_condition(inputs: LinuxCarPlayInputs | None = None) -> str | None:
         return (
             "condition 5: TVOut preferred UI scale must be 2 "
             f"(360x240 points at 720x480); got {item.tvout_scale}"
+        )
+    if item.mode_log is None:
+        return (
+            "condition 5: StarkConfig scale 2 is not enough; the loaded framebuffer "
+            f"must report {_SCALE2_MODE}. Set {_MODE_LOG_ENV} to the SpringBoard mode log"
+        )
+    if item.installed_cache is None:
+        return (
+            "condition 3: the private cache copy must be bound over the installed cache "
+            f"inside the holder namespace; set {_INSTALLED_CACHE_ENV}"
         )
     if item.power_dir is None or not item.power_dir.is_dir():
         return (
@@ -313,19 +380,33 @@ def require_ready(
     return item
 
 
-def _guest_raw(binary: Path, device: str, command: str) -> None:
+def guest_spawn_argv(binary: Path, device: str, command: list[str]) -> list[str]:
+    """Build the x86Sim guest argv. `spawn` runs a program; `raw` is only an input line."""
     clean = validate_safe_segment(device, label="CarPlay device", error_cls=CarPlayError)
+    if not command or any(not part for part in command):
+        raise CarPlayError("guest spawn command is empty or unsafe")
+    if any(part.startswith("-") for part in command[1:]):
+        raise CarPlayError("guest spawn command is empty or unsafe")
+    return [str(binary), "--phone", clean, "spawn", *command]
+
+
+def guest_spawn(binary: Path, device: str, command: list[str]) -> str:
+    """Run a guest program and fail when x86Sim returns no guest result."""
+    argv = guest_spawn_argv(binary, device, command)
     try:
-        run_argv(
-            [str(binary), "--phone", clean, "raw", command],
-            timeout=30.0,
-            c_locale=True,
-        )
+        proc = run_argv(argv, timeout=30.0, c_locale=True)
     except SubprocessError as exc:
         raise CarPlayError(
             "linux-x86sim cannot attach a CarPlay display",
-            hint=f"condition 2: guest command failed: {command}",
+            hint=f"condition 2: guest spawn failed: {' '.join(command)}",
         ) from exc
+    output = f"{proc.stdout}{proc.stderr}".strip()
+    if proc.returncode != 0 or not output:
+        raise CarPlayError(
+            "linux-x86sim cannot attach a CarPlay display",
+            hint=f"condition 2: guest spawn produced no result: {' '.join(command)}",
+        )
+    return output
 
 
 def _start_carplay_services(inputs: LinuxCarPlayInputs) -> None:
@@ -344,13 +425,105 @@ def _start_carplay_services(inputs: LinuxCarPlayInputs) -> None:
         os.environ.get("X86SIM_A64_DYLD_INSERT_LIBRARIES", "libsimshim.dylib:libsimaudio.dylib"),
         inputs.shim,
     )
-    _guest_raw(
+    guest_spawn(
         inputs.x86sim,
         inputs.device,
-        f"launchctl setenv X86SIM_A64_DYLD_INSERT_LIBRARIES {libraries}",
+        ["launchctl", "setenv", "X86SIM_A64_DYLD_INSERT_LIBRARIES", libraries],
     )
-    _guest_raw(inputs.x86sim, inputs.device, "launchctl kickstart user/0/com.apple.carkitd")
-    _guest_raw(inputs.x86sim, inputs.device, "launchctl kickstart user/0/com.apple.CarPlayApp")
+    inserted = guest_spawn(
+        inputs.x86sim,
+        inputs.device,
+        ["launchctl", "getenv", "X86SIM_A64_DYLD_INSERT_LIBRARIES"],
+    )
+    if str(inputs.shim) not in inserted or "libsimshim" not in inserted:
+        raise CarPlayError(
+            "linux-x86sim cannot attach a CarPlay display",
+            hint="condition 2: the CarPlay shim is not on X86SIM_A64_DYLD_INSERT_LIBRARIES",
+        )
+    for job in ("com.apple.carkitd", "com.apple.CarPlayApp"):
+        guest_spawn(inputs.x86sim, inputs.device, ["launchctl", "kickstart", f"user/0/{job}"])
+        printed = guest_spawn(
+            inputs.x86sim,
+            inputs.device,
+            ["launchctl", "print", f"user/0/{job}"],
+        )
+        if "running" not in printed:
+            raise CarPlayError(
+                "linux-x86sim cannot attach a CarPlay display",
+                hint=f"condition 2: {job} is not running",
+            )
+
+
+def holder_bind_argv(holder_pid: int, source: Path, target: Path) -> list[str]:
+    """Bind inside the Darling holder mount namespace. Do not use a fresh unshare."""
+    return [
+        "nsenter",
+        f"--mount=/proc/{holder_pid}/ns/mnt",
+        "--",
+        "mount",
+        "--bind",
+        str(source),
+        str(target),
+    ]
+
+
+def bind_carplay_libraries(inputs: LinuxCarPlayInputs) -> None:
+    """Bind the TVOut framebuffer and the private cache copy in the holder namespace."""
+    if (
+        inputs.holder_pid is None
+        or inputs.simfb is None
+        or inputs.simfb_target is None
+        or inputs.cache_copy is None
+        or inputs.installed_cache is None
+    ):
+        raise CarPlayError(
+            "linux-x86sim cannot attach a CarPlay display",
+            hint="condition 1: holder pid, framebuffer target, and cache paths are required",
+        )
+    if inputs.cache_copy.resolve() == inputs.installed_cache.resolve():
+        raise CarPlayError(
+            "linux-x86sim cannot attach a CarPlay display",
+            hint="condition 3: refusing to bind the installed shared cache onto itself",
+        )
+    for source, target in (
+        (inputs.simfb, inputs.simfb_target),
+        (inputs.cache_copy, inputs.installed_cache),
+    ):
+        argv = holder_bind_argv(inputs.holder_pid, source, target)
+        if "unshare" in argv:
+            raise CarPlayError("refusing a bind outside the Darling holder mount namespace")
+        try:
+            proc = run_argv(argv, timeout=15.0, c_locale=True)
+        except SubprocessError as exc:
+            raise CarPlayError(
+                "linux-x86sim cannot attach a CarPlay display",
+                hint=f"bind mount failed for {target}",
+            ) from exc
+        if proc.returncode != 0:
+            raise CarPlayError(
+                "linux-x86sim cannot attach a CarPlay display",
+                hint=f"bind mount failed for {target}: {proc.stderr.strip()}",
+            )
+
+
+def require_scale2_mode(inputs: LinuxCarPlayInputs) -> None:
+    """Reject the phone-scale TVOut mode. StarkConfig alone does not set scale 2."""
+    if inputs.mode_log is None or not inputs.mode_log.is_file():
+        raise CarPlayError(
+            "linux-x86sim cannot attach a CarPlay display",
+            hint="condition 5: TVOut mode log is missing",
+        )
+    text = inputs.mode_log.read_text(encoding="utf-8", errors="replace")
+    if _SCALE3_MODE in text and _SCALE2_MODE not in text:
+        raise CarPlayError(
+            "linux-x86sim cannot attach a CarPlay display",
+            hint="condition 5: TVOut is 240x160@3x; the framebuffer must use 360x240@2x",
+        )
+    if _SCALE2_MODE not in text:
+        raise CarPlayError(
+            "linux-x86sim cannot attach a CarPlay display",
+            hint="condition 5: TVOut mode 360x240@2x was not observed",
+        )
 
 
 def enable_linux_carplay(session: SessionRecord, display: DisplayProfile) -> CarPlayDisplay:
@@ -362,6 +535,7 @@ def enable_linux_carplay(session: SessionRecord, display: DisplayProfile) -> Car
             hint="condition 2: device data or display-2 power directory is missing",
         )
     chosen = linux_display_profile(display)
+    bind_carplay_libraries(inputs)
     write_stark_config(inputs.data_dir, chosen)
     existing = os.environ.get("X86SIM_A64_DYLD_INSERT_LIBRARIES", "")
     if inputs.shim is not None:
@@ -371,6 +545,7 @@ def enable_linux_carplay(session: SessionRecord, display: DisplayProfile) -> Car
     _start_carplay_services(inputs)
     trigger = inputs.power_dir / "simfb-power-tvout"
     trigger.write_text("on\n", encoding="utf-8")
+    require_scale2_mode(inputs)
     return CarPlayDisplay(
         TVOUT_DISPLAY_ID,
         "TVOut",
