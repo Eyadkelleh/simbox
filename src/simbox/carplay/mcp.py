@@ -21,6 +21,7 @@ _TOOLS = (
     "carplay_status",
     "carplay_enable",
     "carplay_screenshot",
+    "carplay_tap",
     "carplay_review",
     "carplay_stop",
 )
@@ -65,6 +66,14 @@ def call_tool(name: str, arguments: dict[str, Any], manager: SessionManager) -> 
             dest.unlink()
         written = manager.capture(session_id, dest, lease_token=lease)
         return _result({"path": str(written)})
+    if name == "carplay_tap":
+        manager.tap(
+            session_id,
+            float(arguments.get("x", 0)),
+            float(arguments.get("y", 0)),
+            lease_token=lease,
+        )
+        return _result({"ok": True})
     if name == "carplay_review":
         record = manager.get(session_id, lease_token=lease)
         frame = Path(record.workdir) / "carplay.png"

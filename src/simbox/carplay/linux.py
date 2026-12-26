@@ -45,6 +45,7 @@ _SIMFB_TARGET_ENV = "SIMBOX_CARPLAY_SIMFB_TARGET"
 _MODE_LOG_ENV = "SIMBOX_CARPLAY_MODE_LOG"
 _SOURCE_ENV = "SIMBOX_CARPLAY_SIMFB_SOURCE"
 _RUNTIME_ENV = "SIMBOX_CARPLAY_RUNTIME"
+_SCREEN_FIX_ENV = "SIMBOX_CARPLAY_SCREEN_FIX"
 _SCALE2_SHA256 = "5c11f65764cd5b4cf88761963f70fe1a3d115237e812150f88a7026fe93b6406"
 _POWER_HOST_DIR = Path("/tmp/xdg-runtime-box-7")  # noqa: S108  # host path of the mapped library trigger
 _POWER_TRIGGER = b"simfb-power-tvout"
@@ -72,6 +73,7 @@ class LinuxCarPlayInputs:
     mode_log: Path | None
     simfb_source: Path | None
     runtime: Path | None
+    screen_fix: Path | None = None
 
 
 def _env_path(name: str) -> Path | None:
@@ -105,6 +107,7 @@ def load_inputs() -> LinuxCarPlayInputs:
         mode_log=_configured_path(_MODE_LOG_ENV),
         simfb_source=_env_path(_SOURCE_ENV),
         runtime=_env_path(_RUNTIME_ENV),
+        screen_fix=_env_path(_SCREEN_FIX_ENV),
     )
 
 
@@ -216,6 +219,12 @@ def missing_condition(inputs: LinuxCarPlayInputs | None = None) -> str | None:
             "condition 2: CarPlay launch plists live in the runtime, not the device folder; "
             f"set {_RUNTIME_ENV}"
         )
+    screen_fix_raw = os.environ.get(_SCREEN_FIX_ENV, "").strip()
+    if screen_fix_raw and (item.screen_fix is None or not item.screen_fix.is_file()):
+        return (
+            f"{_SCREEN_FIX_ENV} is set but the screen-size library is missing; "
+            "build src/simbox/carplay/shim/screenfix.c for the arm64 iOS Simulator"
+        )
     if item.installed_cache is None:
         return (
             "condition 3: the private cache copy must be bound over the installed cache "
@@ -279,12 +288,15 @@ def write_stark_config(data_dir: Path, display: DisplayProfile) -> Path:
     return dest
 
 
-def dyld_insert_libraries(existing: str, shim: Path) -> str:
-    """Keep libsimshim and libsimaudio, then append the CarPlay shim."""
+def dyld_insert_libraries(existing: str, shim: Path, screen_fix: Path | None = None) -> str:
+    """Keep libsimshim and libsimaudio, then append the CarPlay shim and optional screen fix."""
     parts = [part for part in existing.split(":") if part]
-    shim_text = str(shim)
-    if shim_text not in parts:
-        parts.append(shim_text)
+    for library in (shim, screen_fix):
+        if library is None:
+            continue
+        text = str(library)
+        if text not in parts:
+            parts.append(text)
     return ":".join(parts)
 
 
@@ -495,6 +507,7 @@ def _start_carplay_services(inputs: LinuxCarPlayInputs) -> None:
     libraries = dyld_insert_libraries(
         os.environ.get("X86SIM_A64_DYLD_INSERT_LIBRARIES", "libsimshim.dylib:libsimaudio.dylib"),
         inputs.shim,
+        inputs.screen_fix,
     )
     guest_spawn(
         inputs.x86sim,
@@ -718,7 +731,7 @@ def enable_linux_carplay(session: SessionRecord, display: DisplayProfile) -> Car
     existing = os.environ.get("X86SIM_A64_DYLD_INSERT_LIBRARIES", "")
     if inputs.shim is not None:
         os.environ["X86SIM_A64_DYLD_INSERT_LIBRARIES"] = dyld_insert_libraries(
-            existing, inputs.shim
+            existing, inputs.shim, inputs.screen_fix
         )
     _start_carplay_services(inputs)
     trigger = inputs.power_dir / "simfb-power-tvout"

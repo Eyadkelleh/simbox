@@ -1831,7 +1831,7 @@ Capture the session CarPlay display.
 
 #### `simbox carplay tap`
 
-Tap the session CarPlay display.
+Tap the session CarPlay display. On Linux this creates the CarPlay touch service on the first tap and sends digitizer down/up to simhid.sock.
 
 - `session_id`: Session id from simbox carplay start.
 - `x`: CarPlay X coordinate in pixels.

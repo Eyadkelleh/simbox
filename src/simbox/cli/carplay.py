@@ -71,7 +71,14 @@ def register_carplay_parsers(
         required=True,
         help="Lease token returned at session start.",
     )
-    tap = sub.add_parser("tap", parents=[json_parent], help="Tap the session CarPlay display.")
+    tap = sub.add_parser(
+        "tap",
+        parents=[json_parent],
+        help=(
+            "Tap the session CarPlay display. On Linux this creates the CarPlay "
+            "touch service on the first tap and sends digitizer down/up to simhid.sock."
+        ),
+    )
     tap.add_argument("session_id", help="Session id from simbox carplay start.")
     tap.add_argument("x", type=float, help="CarPlay X coordinate in pixels.")
     tap.add_argument("y", type=float, help="CarPlay Y coordinate in pixels.")

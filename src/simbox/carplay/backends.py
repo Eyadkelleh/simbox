@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from simbox._png import parse_and_validate_png_file
+from simbox.carplay.hid import tap_linux_carplay
 from simbox.carplay.linux import (
     capture_linux_carplay,
     enable_linux_carplay,
@@ -57,7 +58,7 @@ class LinuxX86SimBackend:
             True,
             ready,
             ready,
-            False,
+            ready,
             reason,
             ((720, 480), (800, 480)),
         )
@@ -81,11 +82,8 @@ class LinuxX86SimBackend:
         return capture_linux_carplay(session, dest)
 
     def tap(self, session: SessionRecord, x: float, y: float) -> None:
-        del session, x, y
-        raise CarPlayError(
-            "linux-x86sim cannot tap a CarPlay display",
-            hint="The proven Linux frame path does not yet include CarPlay HID.",
-        )
+        del session
+        tap_linux_carplay(x, y)
 
 
 class MacSimBackend:

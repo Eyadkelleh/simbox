@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import struct
 import threading
 import zlib
@@ -13,6 +14,7 @@ from subprocess import CompletedProcess
 import pytest
 
 from simbox._png import parse_and_validate_png_file
+from simbox.carplay import hid as carplay_hid
 from simbox.carplay.backends import (
     LinuxX86SimBackend,
     MacSimBackend,
@@ -21,6 +23,7 @@ from simbox.carplay.backends import (
     register_backend,
     select_backend,
 )
+from simbox.carplay.hid import create_carplay_service_message, tap_linux_carplay
 from simbox.carplay.http import serve_carplay_http
 from simbox.carplay.linux import (
     LinuxCarPlayInputs,
@@ -263,6 +266,16 @@ def test_linux_start_path_names_the_missing_condition_and_keeps_scale_2(
     )
     assert joined.startswith("libsimshim.dylib:libsimaudio.dylib:")
     assert joined.endswith("carplay-shim.dylib")
+    with_fix = dyld_insert_libraries(
+        joined,
+        Path("/tmp/carplay-shim.dylib"),
+        Path("/tmp/libscreenfix.dylib"),
+    )
+    assert with_fix.endswith("libscreenfix.dylib")
+    source = Path("src/simbox/carplay/shim/screenfix.c").read_text(encoding="utf-8")
+    assert "720" in source and "480" in source
+    assert "150" in source and "100" in source
+    assert "-lobjc -lSystem" in source
 
 
 def test_guest_commands_use_spawn_and_holder_binds(tmp_path: Path) -> None:
@@ -711,4 +724,91 @@ def test_mac_sim_enable_and_capture_with_stubbed_simctl(
     assert dest.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert any("screenConfig" in cmd for cmd in commands)
     assert any("screenshot" in cmd for cmd in commands)
+    manager.stop(record.session_id, lease_token=record.lease_token)
+
+
+def test_linux_carplay_tap_creates_digitizer_then_sends_target_1(
+    paths: SimboxPaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    carplay_hid._created_sockets.clear()
+    data_dir = tmp_path / "device-data"
+    data_dir.mkdir()
+    sock_path = data_dir / "simhid.sock"
+    received: list[str] = []
+    ready = threading.Event()
+
+    def serve() -> None:
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(sock_path))
+        server.listen(1)
+        ready.set()
+        conn, _addr = server.accept()
+        with conn:
+            buf = b""
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    text = line.decode("ascii")
+                    received.append(text)
+                    if text == "ping":
+                        conn.sendall(b"pong hid=1\n")
+        server.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=2)
+    monkeypatch.setenv("SIMBOX_CARPLAY_DATA", str(data_dir))
+    monkeypatch.setattr("simbox.carplay.hid.time.sleep", lambda _seconds: None)
+
+    tap_linux_carplay(360, 240, data_dir=data_dir)
+    thread.join(timeout=2)
+    assert received[0] == "ping"
+    created = bytes.fromhex(received[1].removeprefix("raw "))
+    assert created == create_carplay_service_message()[0x18:]
+    assert struct.unpack_from("<I", created, 0x18)[0] == 7
+    assert struct.unpack_from("<I", created, 0x28)[0] == 1
+    assert created[0x2C] == 1
+    down = bytes.fromhex(received[2].removeprefix("raw "))
+    up = bytes.fromhex(received[3].removeprefix("raw "))
+    assert struct.unpack_from("<I", down, 0x08)[0] == 0x0B
+    assert struct.unpack_from("<I", down, 0x54)[0] == 1
+    assert struct.unpack_from("<I", up, 0x08)[0] == 0x0B
+    assert struct.unpack_from("<I", up, 0x54)[0] == 1
+    assert received[2].startswith("raw ")
+    assert received[3].startswith("raw ")
+
+    carplay_hid._created_sockets.clear()
+    called: list[tuple[float, float]] = []
+
+    def fake_tap(x: float, y: float, *, data_dir: Path | None = None) -> None:
+        del data_dir
+        called.append((x, y))
+
+    monkeypatch.setattr("simbox.carplay.backends.tap_linux_carplay", fake_tap)
+    manager = SessionManager(paths)
+    record = manager.start(backend="linux-x86sim")
+    assert (
+        main(["carplay", "tap", record.session_id, "10", "20", "--lease", record.lease_token]) == 0
+    )
+    capsys.readouterr()
+    assert called == [(10.0, 20.0)]
+    tapped = call_tool(
+        "carplay_tap",
+        {
+            "session_id": record.session_id,
+            "lease": record.lease_token,
+            "x": 30,
+            "y": 40,
+        },
+        manager,
+    )
+    assert '"ok": true' in tapped["content"][0]["text"]
+    assert called == [(10.0, 20.0), (30.0, 40.0)]
     manager.stop(record.session_id, lease_token=record.lease_token)
