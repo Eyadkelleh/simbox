@@ -12,6 +12,7 @@ from subprocess import CompletedProcess
 
 import pytest
 
+from simbox._png import parse_and_validate_png_file
 from simbox.carplay.backends import (
     LinuxX86SimBackend,
     MacSimBackend,
@@ -24,6 +25,7 @@ from simbox.carplay.http import serve_carplay_http
 from simbox.carplay.linux import (
     LinuxCarPlayInputs,
     accept_carplay_frame,
+    capture_linux_carplay,
     dyld_insert_libraries,
     guest_spawn,
     guest_spawn_argv,
@@ -366,6 +368,68 @@ def test_silent_spawn_succeeds_and_stale_scale2_log_is_rejected(
     with pytest.raises(CarPlayError, match="cannot attach") as unbound:
         require_scale2_mode(mismatched, None)
     assert unbound.value.hint is not None and "digest" in unbound.value.hint
+
+
+def _write_ring(path: Path, width: int, height: int, stride: int, pixel: bytes) -> None:
+    header = bytearray(4096)
+    slot_bytes = stride * height
+    struct.pack_into("<8I", header, 0, 1, 1, 1, slot_bytes, width, height, stride, 0)
+    struct.pack_into("<I", header, 40, 0)
+    row = pixel * width + b"\xff" * (stride - width * 4)
+    path.write_bytes(bytes(header) + row * height)
+
+
+def test_linux_screenshot_stores_phone_frame_with_padded_stride(
+    paths: SimboxPaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    phone_ring = tmp_path / "phone.ring"
+    car_ring = tmp_path / "phone-2.ring"
+    _write_ring(phone_ring, 1206, 2, 4864, b"\x10\x20\x30\xff")
+    rows = bytearray()
+    for y in range(480):
+        for x in range(720):
+            rows.extend(((x * 3) % 256, (y * 5) % 256, (x + y) % 256, 255))
+    header = bytearray(4096)
+    struct.pack_into("<8I", header, 0, 1, 1, 1, 720 * 4 * 480, 720, 480, 720 * 4, 0)
+    car_ring.write_bytes(bytes(header) + bytes(rows))
+
+    inputs = LinuxCarPlayInputs(
+        None,
+        None,
+        None,
+        None,
+        None,
+        "carplay-exp-272",
+        None,
+        phone_ring,
+        None,
+        2,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    monkeypatch.setattr("simbox.carplay.linux.require_ready", lambda **kwargs: inputs)
+    manager = SessionManager(paths)
+    record = manager.start(backend="linux-x86sim")
+    dest = tmp_path / "shot.png"
+    capture_linux_carplay(record, dest)
+    phone = Path(record.workdir) / "phone.png"
+    stored = Path(record.workdir) / "carplay.png"
+    assert dest.is_file() and stored.is_file() and phone.is_file()
+    parsed, _err = parse_and_validate_png_file(phone)
+    assert parsed is not None
+    assert (parsed.width, parsed.height) == (1206, 2)
+    assert parsed.raw_pixels[1:4] == bytes((0x30, 0x20, 0x10))
+
+    phone_ring.unlink()
+    (Path(record.workdir) / "phone.png").unlink()
+    dest2 = tmp_path / "shot2.png"
+    capture_linux_carplay(record, dest2)
+    assert dest2.is_file()
+    assert not (Path(record.workdir) / "phone.png").exists()
+    manager.stop(record.session_id, lease_token=record.lease_token)
 
 
 def test_review_rejects_black_frame_and_view_does_not_invent_one(tmp_path: Path) -> None:

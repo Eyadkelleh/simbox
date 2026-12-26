@@ -734,9 +734,23 @@ def enable_linux_carplay(session: SessionRecord, display: DisplayProfile) -> Car
     )
 
 
+def store_phone_frame(session: SessionRecord, ring: Path | None) -> Path | None:
+    """Decode the phone ring into the session workdir. A missing ring stays empty."""
+    if ring is None or not ring.is_file():
+        return None
+    try:
+        png = read_ring_png(ring)
+    except (CarPlayError, OSError):
+        return None
+    dest = Path(session.workdir) / "phone.png"
+    tmp = dest.with_suffix(".png.tmp")
+    tmp.write_bytes(png)
+    tmp.replace(dest)
+    return dest
+
+
 def capture_linux_carplay(session: SessionRecord, dest: Path) -> Path:
     """Capture display 2 and publish it only after the frame checks pass."""
-    del session
     inputs = require_ready(action="capture a CarPlay display")
     if inputs.ring is None:
         raise CarPlayError(
@@ -750,13 +764,17 @@ def capture_linux_carplay(session: SessionRecord, dest: Path) -> Path:
             hint="display 2 ring is missing; no TVOut frame was published",
         )
     png = read_ring_png(ring)
+    phone = store_phone_frame(session, inputs.ring)
     tmp = dest.with_suffix(dest.suffix + ".tmp")
     tmp.write_bytes(png)
     try:
-        accept_carplay_frame(tmp, display_id=TVOUT_DISPLAY_ID)
+        accept_carplay_frame(tmp, display_id=TVOUT_DISPLAY_ID, phone_png=phone)
         tmp.replace(dest)
     except Exception:
         tmp.unlink(missing_ok=True)
         dest.unlink(missing_ok=True)
         raise
+    workdir_frame = Path(session.workdir) / "carplay.png"
+    if dest.resolve() != workdir_frame.resolve():
+        workdir_frame.write_bytes(dest.read_bytes())
     return dest
