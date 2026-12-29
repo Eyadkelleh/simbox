@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import shlex
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal
 
 from simbox.cli.common import (
     optional_cli_path,
@@ -17,186 +17,124 @@ from simbox.cli.common import (
 )
 from simbox.cli.fabric_common import (
     AUTH_ENV_VAR,
-    CONSOLE_ENV_VAR,
+    add_remote_mesh_flags,
     build_optional_remote_client,
     emit_fabric_json,
     load_optional_spec,
     make_child_json_parent,
 )
+from simbox.cli.table import build_table
 from simbox.errors import FabricError, SimboxError
-from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
     from simbox.fabric.models import SimboxProjectSpec
     from simbox.fabric.runner import FabricStepRequest
+    from simbox.paths import SimboxPaths
 
-_BUILD_BACKENDS = ("linux-x86sim", "mac-native")
-_TEST_BACKENDS = ("linux-x86sim", "mac-native")
 _VERIFY_BACKENDS = ("linux-x86sim", "mac-native", "android")
 _SIMULATOR_PLATFORMS = ("ios", "ipados", "watchos", "tvos", "visionos")
-_BUILD_STEP_CHOICES: tuple[str, ...] = (
-    "build",
-    "kmp-link",
-    "xcode-asset",
-    "sign",
-    "archive",
-    "release",
-)
-_TEST_STEP_CHOICES: tuple[str, ...] = ("test", "xctest")
 
 
 def _emit_json(payload: Any) -> None:
     emit_fabric_json(payload, domain="workflow")
 
 
-def _add_remote_mesh_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--console",
-        "--console-url",
-        default=None,
-        metavar="URL",
-        help=f"Optional remote mesh console URL (or set ${CONSOLE_ENV_VAR}).",
-    )
-    parser.add_argument(
-        "--token-env",
-        default=AUTH_ENV_VAR,
-        metavar="VAR",
-        help=f"Env var holding console bearer token (default: {AUTH_ENV_VAR}; '-' for stdin).",
-    )
+_MESH_TIMEOUT = """
+  --timeout:float=120.0 <SECS> | Remote waiter HTTP timeout in seconds (1..300; default: 120).
+"""
 
 
-def _add_step_runner_flags(
-    parser: argparse.ArgumentParser,
-    *,
-    backend_choices: tuple[str, ...],
-    step_choices: tuple[str, ...] = (),
-    default_step: str | None = None,
-) -> None:
-    named = default_step is None
-    if named:
-        parser.add_argument("workflow", metavar="NAME", help="Workflow declared in simbox.toml.")
-        cast(Any, parser).double_dash_tail_dest = "cmd"
-    else:
-        group = parser.add_mutually_exclusive_group()
-        group.add_argument(
-            "--workflow", metavar="NAME", help=f"Run a named {default_step} workflow."
-        )
-        group.add_argument(
-            "--step",
-            choices=step_choices,
-            default=default_step,
-            help=f"Fabric workflow step kind (default: {default_step}).",
-        )
-    parser.add_argument(
-        "--workspace",
-        default=None,
-        metavar="DIR",
-        help="Local workspace root directory (default: current working directory).",
-    )
-    parser.add_argument(
-        "--cwd",
-        default=".",
-        metavar="REL",
-        help="Relative working directory inside workspace / worker exec_root (default: '.').",
-    )
-    parser.add_argument(
-        "--output",
-        *(("--output-artifact",) if default_step == "test" else ()),
-        default=None,
-        metavar="REL",
-        help="Relative output artifact path to store/sync via CAS after exit 0.",
-    )
-    parser.add_argument(
-        "--output-kind",
-        default=None,
-        metavar="KIND",
-        help=(
-            "Optional explicit CAS artifact kind "
-            "(app-bundle, xctestrun, apk, ipa, file, directory)."
-        ),
-    )
-    parser.add_argument(
-        "--source-rev",
-        default=None,
-        metavar="SHA",
-        help="Expected git HEAD commit SHA prefix (7-40 hex chars) verified before execution.",
-    )
-    parser.add_argument(
-        "--allow-dirty",
-        action="store_true",
-        help="Allow dirty git working tree when verifying --source-rev.",
-    )
-    parser.add_argument(
-        "--env",
-        action="append",
-        default=[],
-        metavar="KEY=VALUE",
-        help="Safe build env override (repeatable; loader/proxy/secret vars rejected).",
-    )
-    parser.add_argument("--platform", default=None, help="Target platform constraint (e.g. ios).")
-    parser.add_argument("--runtime", default=None, help="Target runtime constraint.")
-    parser.add_argument("--arch", default=None, help="Required host architecture (e.g. arm64).")
-    parser.add_argument("--gpu", action="store_true", help="Require GPU-capable node.")
-    parser.add_argument(
-        "--backend",
-        action="append",
-        choices=backend_choices,
-        default=[],
-        help=(
-            "Prefer eligible backends in order (repeatable). Policy and step capabilities "
-            "can select another backend. Use --node to pin placement."
-        ),
-    )
-    parser.add_argument(
-        "--label",
-        action="append",
-        default=[],
-        metavar="LABEL",
-        help="Required node label (repeatable).",
-    )
-    parser.add_argument("--node", default=None, metavar="ID", help="Pin a specific target node_id.")
-    parser.add_argument(
-        "--op-id",
-        default=None,
-        metavar="OP_ID",
-        help="Reuse a stable remote operation ID to reattach without duplicating execution.",
-    )
-    parser.add_argument(
-        "--enrollment-id",
-        default=None,
-        metavar="ID",
-        help="Expected remote mesh enrollment ID when reattaching to a pinned node.",
-    )
-    parser.add_argument("--spec", default=None, metavar="FILE", help="Path to simbox.toml spec.")
-    if named:
-        parser.set_defaults(timeout=120.0)
-    else:
-        parser.add_argument(
-            "--timeout",
-            type=float,
-            default=120.0,
-            metavar="SECS",
-            help="Remote waiter HTTP timeout in seconds (1..300; default: 120).",
-        )
-    parser.add_argument(
-        "--timeout" if named else "--exec-timeout",
-        dest="exec_timeout",
-        type=float,
-        metavar="SECS",
-        help="Step execution timeout in seconds (1..1800; defaults to workflow timeout or 600).",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Show policy-enforced routing plan without executing the command.",
-    )
-    _add_remote_mesh_flags(parser)
-    parser.add_argument(
-        "cmd",
-        nargs="*" if named else argparse.REMAINDER,
-        help="Allowlisted build/test command (pass after '--', e.g. -- swift build).",
-    )
+def _step_options(command: Literal["workflow", "build", "test"]) -> str:
+    named = command == "workflow"
+    output = "--output,--output-artifact" if command == "test" else "--output"
+    timeout = "--timeout" if named else "--exec-timeout"
+    cmd = "cmd*" if named else "cmd..."
+    return f"""
+  --workspace <DIR> | Local workspace root directory (default: current working directory).
+  --cwd=. <REL> | Relative working directory inside workspace / worker exec_root (default: '.').
+  {output} <REL> | Relative output artifact path to store/sync via CAS after exit 0.
+  --output-kind <KIND> | Optional explicit CAS artifact kind
+    | (app-bundle, xctestrun, apk, ipa, file, directory).
+  --source-rev <SHA> | Expected git HEAD commit SHA prefix (7-40 hex chars) verified before
+    | execution.
+  --allow-dirty! | Allow dirty git working tree when verifying --source-rev.
+  --env[] <KEY=VALUE> | Safe build env override (repeatable; loader/proxy/secret vars rejected).
+  --platform | Target platform constraint (e.g. ios).
+  --runtime | Target runtime constraint.
+  --arch | Required host architecture (e.g. arm64).
+  --gpu! | Require GPU-capable node.
+  --backend[]={{linux-x86sim|mac-native}} | Prefer eligible backends in order (repeatable).
+    | Policy and step capabilities can select another backend. Use --node to pin placement.
+  --label[] <LABEL> | Required node label (repeatable).
+  --node <ID> | Pin a specific target node_id.
+  --op-id <OP_ID> | Reuse a stable remote operation ID to reattach without duplicating execution.
+  --enrollment-id <ID> | Expected remote mesh enrollment ID when reattaching to a pinned node.
+  --spec <FILE> | Path to simbox.toml spec.
+{"" if named else _MESH_TIMEOUT}
+  {timeout}:float->exec_timeout <SECS> | Step execution timeout in seconds (1..1800;
+    | defaults to workflow timeout or 600).
+  --dry-run! | Show policy-enforced routing plan without executing the command.
+  +remote
+  {cmd} | Allowlisted build/test command (pass after '--', e.g. -- swift build).
+"""
+
+
+_STEP_TABLE = f"""
+workflow +json >workflow_action | $top
+workflow list +child_json | Show declared workflows and effective commands.
+  --spec <FILE> | Path to simbox.toml spec.
+workflow run +child_json >>cmd timeout:float=120.0 | Run offline preflight or a named command.
+    | Only command steps accept argv after '--'.
+  workflow <NAME> | Workflow declared in simbox.toml.
+{_step_options("workflow")}
+build +json | $top
+  ^mode --workflow <NAME> | Run a named build workflow.
+  ^mode --step={{build|kmp-link|xcode-asset|sign|archive|release}}=build | Fabric workflow step kind
+    | (default: build).
+{_step_options("build")}
+test +json | $top
+  ^mode --workflow <NAME> | Run a named test workflow.
+  ^mode --step={{test|xctest}}=test | Fabric workflow step kind (default: test).
+{_step_options("test")}
+  --shards:int <N> | Split test targets into up to N shards (1..64).
+  --shard-target[]? <TARGET> | Test target or suite (repeatable). Replaces {{targets}} or appends
+    | to the command.
+  --max-concurrency:int <N> | Maximum concurrent shards (1..64, default 4).
+"""
+
+_VERIFY_TABLE = """
+verify +json | $top
+  --bundle-id | Launch ID (inferred from --app or --artifact-id).
+  --app <PATH> | Local .app or Android APK to install via CAS.
+  --artifact-id <SHA256> | Pre-stored CAS artifact_id to install instead of --app.
+  --device=simbox-verify | Target simulator device name.
+  --platform=ios | Simulator platform, including android (default: ios).
+  --preset | Target device preset (Android uses the default AVD profile).
+  --runtime | Optional target OS runtime selector.
+  --arg[] <ARG> | App launch argument (repeatable).
+  --settle:float=0.0 <SECS> | Seconds to wait after launch before screenshot (0..30; default: 0).
+  --max-diff:float=0.02 <RATIO> | Maximum allowed pixel diff ratio (0.0..1.0; default: 0.02).
+  --tolerance:int=2 <DELTA> | Per-channel 8-bit tolerance 0..255 (default: 2).
+  --baseline <NODE_ID> | Explicit baseline node_id.
+  --node[] <NODE_ID> | Target node_id to include (repeatable).
+  --backend[]={$verify_backends} | Only verify on the listed simulator backends (repeatable).
+    | Use --node to select individual nodes.
+  --keep-running! | Do not stop devices started during verification.
+  --trace-out <FILE> | Explicit output path for the .simtrace bundle.
+  --always-trace! | Write a .simtrace bundle even when differential verification passes.
+  --timeout:float=120.0 <SECS> | Per-action timeout in seconds (1..300; default: 120).
+  --spec <FILE> | Path to simbox.toml spec.
+  +remote
+replay +json | $top
+  bundle | Path to the .simtrace bundle.
+  --extract <DIR> | Extract verified .simtrace contents atomically into DIR.
+  --force! | Allow replacing a non-empty --extract target directory.
+  --re-run! | Re-run declarative verification from verified replay metadata against live nodes.
+  --trace-out <FILE> | Output path for a new .simtrace bundle if --re-run diverges.
+  --spec <FILE> | Optional simbox.toml policy/node spec applied during --re-run.
+  +remote
+"""
 
 
 def register_workflow_parsers(
@@ -204,207 +142,18 @@ def register_workflow_parsers(
     json_parent: argparse.ArgumentParser,
 ) -> None:
     """Register named workflows and direct step commands."""
-    child_json = make_child_json_parent()
-    workflow = subparsers.add_parser(
-        "workflow",
-        parents=[json_parent],
+    parsers = build_table(
+        subparsers,
+        _STEP_TABLE + _VERIFY_TABLE,
+        parents={"json": json_parent, "child_json": make_child_json_parent()},
+        snippets={"remote": lambda parser: add_remote_mesh_flags(parser, "--console-url")},
+        choices={"verify_backends": _VERIFY_BACKENDS},
         allow_abbrev=False,
-        help="List or run named workflows from simbox.toml.",
     )
-    actions = workflow.add_subparsers(dest="workflow_action", required=True)
-    listing = actions.add_parser(
-        "list",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Show declared workflows and effective commands.",
+    parsers[("verify",)].epilog = (
+        "For native verification use simbox verify --spec FILE.simspec --world WORLD. "
+        "See simbox help verify."
     )
-    listing.add_argument("--spec", metavar="FILE", help="Path to simbox.toml spec.")
-    run = actions.add_parser(
-        "run",
-        parents=[child_json],
-        allow_abbrev=False,
-        help="Run offline preflight or a named command. Only command steps accept argv after '--'.",
-    )
-    _add_step_runner_flags(run, backend_choices=_BUILD_BACKENDS)
-
-    build_p = subparsers.add_parser(
-        "build",
-        parents=[json_parent],
-        allow_abbrev=False,
-        help="Route and execute a hybrid local/remote build, link, sign, or archive step.",
-    )
-    _add_step_runner_flags(
-        build_p,
-        backend_choices=_BUILD_BACKENDS,
-        step_choices=_BUILD_STEP_CHOICES,
-        default_step="build",
-    )
-
-    test_p = subparsers.add_parser(
-        "test",
-        parents=[json_parent],
-        allow_abbrev=False,
-        help="Route and execute a hybrid local/remote test or XCTest step.",
-    )
-    _add_step_runner_flags(
-        test_p, backend_choices=_TEST_BACKENDS, step_choices=_TEST_STEP_CHOICES, default_step="test"
-    )
-
-    test_p.add_argument(
-        "--shards", type=int, metavar="N", help="Split test targets into up to N shards (1..64)."
-    )
-    test_p.add_argument(
-        "--shard-target",
-        action="append",
-        metavar="TARGET",
-        help="Test target or suite (repeatable). Replaces {targets} or appends to the command.",
-    )
-    test_p.add_argument(
-        "--max-concurrency",
-        type=int,
-        default=None,
-        metavar="N",
-        help="Maximum concurrent shards (1..64, default 4).",
-    )
-
-    verify_p = subparsers.add_parser(
-        "verify",
-        parents=[json_parent],
-        allow_abbrev=False,
-        epilog="For native verification use simbox verify --spec FILE.simspec --world WORLD. "
-        "See simbox help verify.",
-        help="Run cross-backend differential verification and capture .simtrace on divergence.",
-    )
-    verify_p.add_argument("--bundle-id", help="Launch ID (inferred from --app or --artifact-id).")
-    verify_p.add_argument(
-        "--app", default=None, metavar="PATH", help="Local .app or Android APK to install via CAS."
-    )
-    verify_p.add_argument(
-        "--artifact-id",
-        default=None,
-        metavar="SHA256",
-        help="Pre-stored CAS artifact_id to install instead of --app.",
-    )
-    verify_p.add_argument("--device", default="simbox-verify", help="Target simulator device name.")
-    verify_p.add_argument(
-        "--platform", default="ios", help="Simulator platform, including android (default: ios)."
-    )
-    verify_p.add_argument(
-        "--preset",
-        default=None,
-        help="Target device preset (Android uses the default AVD profile).",
-    )
-    verify_p.add_argument("--runtime", default=None, help="Optional target OS runtime selector.")
-    verify_p.add_argument(
-        "--arg",
-        action="append",
-        default=[],
-        metavar="ARG",
-        help="App launch argument (repeatable).",
-    )
-    verify_p.add_argument(
-        "--settle",
-        type=float,
-        default=0.0,
-        metavar="SECS",
-        help="Seconds to wait after launch before screenshot (0..30; default: 0).",
-    )
-    verify_p.add_argument(
-        "--max-diff",
-        type=float,
-        default=0.02,
-        metavar="RATIO",
-        help="Maximum allowed pixel diff ratio (0.0..1.0; default: 0.02).",
-    )
-    verify_p.add_argument(
-        "--tolerance",
-        type=int,
-        default=2,
-        metavar="DELTA",
-        help="Per-channel 8-bit tolerance 0..255 (default: 2).",
-    )
-    verify_p.add_argument(
-        "--baseline", default=None, metavar="NODE_ID", help="Explicit baseline node_id."
-    )
-    verify_p.add_argument(
-        "--node",
-        action="append",
-        default=[],
-        metavar="NODE_ID",
-        help="Target node_id to include (repeatable).",
-    )
-    verify_p.add_argument(
-        "--backend",
-        action="append",
-        choices=_VERIFY_BACKENDS,
-        default=[],
-        help=(
-            "Only verify on the listed simulator backends (repeatable). "
-            "Use --node to select individual nodes."
-        ),
-    )
-    verify_p.add_argument(
-        "--keep-running",
-        action="store_true",
-        help="Do not stop devices started during verification.",
-    )
-    verify_p.add_argument(
-        "--trace-out",
-        default=None,
-        metavar="FILE",
-        help="Explicit output path for the .simtrace bundle.",
-    )
-    verify_p.add_argument(
-        "--always-trace",
-        action="store_true",
-        help="Write a .simtrace bundle even when differential verification passes.",
-    )
-    verify_p.add_argument(
-        "--timeout",
-        type=float,
-        default=120.0,
-        metavar="SECS",
-        help="Per-action timeout in seconds (1..300; default: 120).",
-    )
-    verify_p.add_argument("--spec", default=None, metavar="FILE", help="Path to simbox.toml spec.")
-    _add_remote_mesh_flags(verify_p)
-
-    replay_p = subparsers.add_parser(
-        "replay",
-        parents=[json_parent],
-        allow_abbrev=False,
-        help="Verify, inspect, extract, or safely re-run a tamper-evident .simtrace bundle.",
-    )
-    replay_p.add_argument("bundle", help="Path to the .simtrace bundle.")
-    replay_p.add_argument(
-        "--extract",
-        default=None,
-        metavar="DIR",
-        help="Extract verified .simtrace contents atomically into DIR.",
-    )
-    replay_p.add_argument(
-        "--force",
-        action="store_true",
-        help="Allow replacing a non-empty --extract target directory.",
-    )
-    replay_p.add_argument(
-        "--re-run",
-        action="store_true",
-        help="Re-run declarative verification from verified replay metadata against live nodes.",
-    )
-    replay_p.add_argument(
-        "--trace-out",
-        default=None,
-        metavar="FILE",
-        help="Output path for a new .simtrace bundle if --re-run diverges.",
-    )
-    replay_p.add_argument(
-        "--spec",
-        default=None,
-        metavar="FILE",
-        help="Optional simbox.toml policy/node spec applied during --re-run.",
-    )
-    _add_remote_mesh_flags(replay_p)
 
 
 def _format_step_receipt(receipt: Mapping[str, Any]) -> str:
