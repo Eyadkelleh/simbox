@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import socket
 import struct
 import threading
 import zlib
+from collections.abc import Callable
+from dataclasses import replace
 from http.client import HTTPConnection
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -28,7 +31,6 @@ from simbox.carplay.http import serve_carplay_http
 from simbox.carplay.linux import (
     LinuxCarPlayInputs,
     accept_carplay_frame,
-    capture_linux_carplay,
     dyld_insert_libraries,
     guest_spawn,
     guest_spawn_argv,
@@ -85,6 +87,13 @@ def test_register_backend_extends_selection_without_rewriting_callers() -> None:
 
         def probe(self) -> BackendCapabilities:
             return BackendCapabilities(self.name, True, False, False, False, "probe only")
+
+        def target(self, udid: str) -> str:
+            del udid
+            return ""
+
+        def detach(self, session: SessionRecord) -> None:
+            del session
 
         def list_displays(self, session: SessionRecord) -> list[CarPlayDisplay]:
             del session
@@ -451,7 +460,7 @@ def test_linux_screenshot_stores_phone_frame_with_padded_stride(
     manager = SessionManager(paths)
     record = manager.start(backend="linux-x86sim")
     dest = tmp_path / "shot.png"
-    capture_linux_carplay(record, dest)
+    manager.capture(record.session_id, dest, lease_token=record.lease_token)
     phone = Path(record.workdir) / "phone.png"
     stored = Path(record.workdir) / "carplay.png"
     assert dest.is_file() and stored.is_file() and phone.is_file()
@@ -463,7 +472,7 @@ def test_linux_screenshot_stores_phone_frame_with_padded_stride(
     phone_ring.unlink()
     (Path(record.workdir) / "phone.png").unlink()
     dest2 = tmp_path / "shot2.png"
-    capture_linux_carplay(record, dest2)
+    manager.capture(record.session_id, dest2, lease_token=record.lease_token)
     assert dest2.is_file()
     assert not (Path(record.workdir) / "phone.png").exists()
     manager.stop(record.session_id, lease_token=record.lease_token)
@@ -714,7 +723,7 @@ def test_mac_sim_enable_and_capture_with_stubbed_simctl(
                 )
             return CompletedProcess(cmd, 0, stdout, "")
         if "screenConfig" in cmd and "power" in cmd:
-            connected["on"] = True
+            connected["on"] = cmd[-1] == "on"
             return CompletedProcess(cmd, 0, "", "")
         if "screenshot" in cmd:
             Path(cmd[-1]).write_bytes(_png_bytes())
@@ -723,7 +732,7 @@ def test_mac_sim_enable_and_capture_with_stubbed_simctl(
             payload = {
                 "devices": {
                     "com.apple.CoreSimulator.SimRuntime.iOS-26-0": [
-                        {"udid": udid, "name": "iPhone 17 Pro"}
+                        {"udid": udid, "name": "iPhone 17 Pro", "state": "Booted"}
                     ]
                 }
             }
@@ -749,7 +758,25 @@ def test_mac_sim_enable_and_capture_with_stubbed_simctl(
     assert dest.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert any("screenConfig" in cmd for cmd in commands)
     assert any("screenshot" in cmd for cmd in commands)
+
+    outside = paths.home / "custom.png"
+    dest.unlink()
+    manager.capture(record.session_id, outside, lease_token=record.lease_token)
+    assert dest.read_bytes() == outside.read_bytes()
+    with pytest.raises(CarPlayError, match="overwrite"):
+        manager.capture(record.session_id, outside, lease_token=record.lease_token)
+    manager.capture(record.session_id, dest, lease_token=record.lease_token)
+    with pytest.raises(CarPlayError, match="already leased"):
+        manager.start(backend="mac-sim", udid=udid.lower())
+
     manager.stop(record.session_id, lease_token=record.lease_token)
+    assert connected["on"] is False
+    # A display the user connected stays on when the session ends.
+    connected["on"] = True
+    borrowed = manager.start(backend="mac-sim", udid=udid)
+    manager.enable(borrowed.session_id, lease_token=borrowed.lease_token)
+    manager.stop(borrowed.session_id, lease_token=borrowed.lease_token)
+    assert connected["on"] is True
 
 
 _HID_GOLDEN = Path(__file__).parent / "data"
@@ -1093,3 +1120,195 @@ def test_http_serves_ipv6_loopback(paths: SimboxPaths) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+class _FakeHost:
+    """Answer the x86sim, nsenter, and launchctl commands that enable and detach run."""
+
+    def __init__(self) -> None:
+        self.running = True
+        self.mounts: list[str] = []
+        self.fail: str = ""
+        self.on_start: Callable[[], None] = lambda: None
+
+    def run(self, cmd: list[str], **kwargs: object) -> CompletedProcess[str]:
+        del kwargs
+        if self.fail and self.fail in cmd:
+            return CompletedProcess(cmd, 1, "", "forced failure")
+        if "mount" in cmd:
+            self.mounts.append(cmd[-1])
+        elif "umount" in cmd:
+            if cmd[-1] not in self.mounts:
+                return CompletedProcess(cmd, 32, "", f"umount: {cmd[-1]}: not mounted.")
+            self.mounts.remove(cmd[-1])
+        elif "list" in cmd:
+            state = "running" if self.running else "stopped"
+            phones = {"phones": [{"name": "carplay-exp-272", "state": state}]}
+            return CompletedProcess(cmd, 0, json.dumps(phones), "")
+        elif "stop" in cmd:
+            self.running = False
+        elif "start" in cmd:
+            self.running = True
+            self.on_start()
+        elif "getenv" in cmd:
+            return CompletedProcess(cmd, 0, os.environ["X86SIM_A64_DYLD_INSERT_LIBRARIES"], "")
+        elif "print" in cmd:
+            return CompletedProcess(cmd, 0, "state = running", "")
+        return CompletedProcess(cmd, 0, "", "")
+
+
+@pytest.fixture
+def linux_host(
+    paths: SimboxPaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[_FakeHost, LinuxCarPlayInputs]:
+    del paths
+    host = _FakeHost()
+    inputs = replace(_ready_linux_inputs(tmp_path, None), holder_pid=os.getpid())
+    monkeypatch.setenv("SIMBOX_CARPLAY_DEVICE", "carplay-exp-272")
+    monkeypatch.setenv("X86SIM_A64_DYLD_INSERT_LIBRARIES", "")
+    monkeypatch.setattr("simbox.carplay.linux.require_ready", lambda **kwargs: inputs)
+    monkeypatch.setattr("simbox.carplay.linux.binary_is_scale2", lambda path: True)
+    monkeypatch.setattr("simbox.carplay.linux.run_argv", host.run)
+    return host, inputs
+
+
+def _assert_detached(host: _FakeHost, inputs: LinuxCarPlayInputs) -> None:
+    assert inputs.power_dir is not None and inputs.data_dir is not None
+    assert host.running is False
+    assert host.mounts == []
+    assert list(inputs.power_dir.iterdir()) == []
+    assert not list(inputs.data_dir.rglob("*.plist"))
+
+
+def test_linux_device_has_one_lease_and_stop_detaches_it(
+    paths: SimboxPaths,
+    linux_host: tuple[_FakeHost, LinuxCarPlayInputs],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, inputs = linux_host
+    manager = SessionManager(paths)
+    record = manager.start(backend="linux-x86sim")
+    with pytest.raises(CarPlayError, match="already leased"):
+        manager.start(backend="linux-x86sim")
+    carplay_hid._created_sockets.add("stale")
+    assert manager.enable(record.session_id, lease_token=record.lease_token).attached is True
+    assert carplay_hid._created_sockets == set()
+    assert "libsimshim.dylib" in os.environ["X86SIM_A64_DYLD_INSERT_LIBRARIES"]
+    manager.enable(record.session_id, lease_token=record.lease_token)
+    assert len(host.mounts) == 2
+
+    monkeypatch.setenv("SIMBOX_CARPLAY_DEVICE", "another-device")
+    with pytest.raises(CarPlayError, match="is configured now"):
+        manager.tap(record.session_id, 1, 1, lease_token=record.lease_token)
+    # Detach uses the recorded device, not the one configured now.
+    manager.stop(record.session_id, lease_token=record.lease_token)
+    _assert_detached(host, inputs)
+    assert not Path(record.workdir).exists()
+    assert not list((paths.home / "carplay" / "locks").iterdir())
+
+
+def test_stop_without_enable_leaves_the_device_running(
+    paths: SimboxPaths, linux_host: tuple[_FakeHost, LinuxCarPlayInputs]
+) -> None:
+    host, _inputs = linux_host
+    manager = SessionManager(paths)
+    record = manager.start(backend="linux-x86sim")
+    manager.stop(record.session_id, lease_token=record.lease_token)
+    assert host.running is True
+
+
+def test_failed_bind_is_not_unmounted_later(
+    paths: SimboxPaths, linux_host: tuple[_FakeHost, LinuxCarPlayInputs]
+) -> None:
+    host, inputs = linux_host
+    manager = SessionManager(paths)
+    record = manager.start(backend="linux-x86sim")
+    host.mounts = [str(inputs.simfb_target)]
+    host.fail = "mount"
+    with pytest.raises(CarPlayError, match="cannot attach"):
+        manager.enable(record.session_id, lease_token=record.lease_token)
+    host.fail = ""
+    manager.stop(record.session_id, lease_token=record.lease_token)
+    assert host.mounts == [str(inputs.simfb_target)]
+
+
+def test_failed_detach_keeps_the_session_for_a_retry(
+    paths: SimboxPaths, linux_host: tuple[_FakeHost, LinuxCarPlayInputs]
+) -> None:
+    host, inputs = linux_host
+    now = {"t": 1000.0}
+    manager = SessionManager(paths, clock=lambda: now["t"])
+    record = manager.start(backend="linux-x86sim", ttl_seconds=10)
+    manager.enable(record.session_id, lease_token=record.lease_token)
+    host.fail = "umount"
+    with pytest.raises(CarPlayError, match="cannot detach"):
+        manager.stop(record.session_id, lease_token=record.lease_token)
+    assert manager.get(record.session_id, lease_token=record.lease_token).attached is True
+
+    now["t"] = 1011.0
+    assert manager.list_sessions() == []
+    with pytest.raises(CarPlayError, match="already leased") as blocked:
+        manager.start(backend="linux-x86sim")
+    assert blocked.value.hint is not None and "could not be detached" in blocked.value.hint
+    host.fail = ""
+    manager.start(backend="linux-x86sim")
+    _assert_detached(host, inputs)
+
+
+def test_expiry_during_enable_detaches_the_display(
+    paths: SimboxPaths, linux_host: tuple[_FakeHost, LinuxCarPlayInputs]
+) -> None:
+    host, inputs = linux_host
+    now = {"t": 1000.0}
+    manager = SessionManager(paths, clock=lambda: now["t"])
+    record = manager.start(backend="linux-x86sim", ttl_seconds=10)
+
+    def expire() -> None:
+        now["t"] = 1011.0
+        assert manager.list_sessions() == []
+        assert Path(record.workdir).is_dir()
+
+    host.on_start = expire
+    with pytest.raises(CarPlayError, match="expired during enable"):
+        manager.enable(record.session_id, lease_token=record.lease_token)
+    _assert_detached(host, inputs)
+    assert not Path(record.workdir).exists()
+
+
+def test_stop_waits_for_a_running_enable(
+    paths: SimboxPaths, linux_host: tuple[_FakeHost, LinuxCarPlayInputs]
+) -> None:
+    host, inputs = linux_host
+    manager = SessionManager(paths)
+    record = manager.start(backend="linux-x86sim")
+    stopper = threading.Thread(
+        target=lambda: manager.stop(record.session_id, lease_token=record.lease_token)
+    )
+
+    def stop_meanwhile() -> None:
+        stopper.start()
+        stopper.join(timeout=0.2)
+        assert stopper.is_alive()
+
+    host.on_start = stop_meanwhile
+    manager.enable(record.session_id, lease_token=record.lease_token)
+    stopper.join(timeout=5)
+    assert not stopper.is_alive()
+    _assert_detached(host, inputs)
+
+
+def test_start_without_a_free_port_leaves_no_workdir(
+    paths: SimboxPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("simbox.carplay.sessions._PORT_END", 18699)
+    with pytest.raises(CarPlayError, match="No free CarPlay session port"):
+        SessionManager(paths).start()
+    assert not (paths.home / "carplay" / "sessions").exists()
+
+
+@pytest.mark.parametrize("output", ["not json", "[]"])
+def test_mac_reports_an_invalid_device_list(monkeypatch: pytest.MonkeyPatch, output: str) -> None:
+    backend = MacSimBackend()
+    monkeypatch.setattr(backend, "_simctl", lambda args: output)
+    with pytest.raises(CarPlayError, match="device list is invalid"):
+        backend._find_device("00000000-0000-0000-0000-000000000000")

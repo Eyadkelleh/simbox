@@ -50,6 +50,11 @@ def hid_socket_path(data_dir: Path | None = None) -> Path:
     return path
 
 
+def forget_carplay_services() -> None:
+    """Drop cached services. A restarted device needs the create message again."""
+    _created_sockets.clear()
+
+
 def create_carplay_service_message() -> bytes:
     """IndigoHIDMessageToCreateCarPlayService: op 7, target 1, digitizer flag."""
     message = bytearray(_HEAD + _PAYLOAD)

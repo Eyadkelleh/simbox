@@ -8,12 +8,16 @@ import re
 import shutil
 import time
 from pathlib import Path
+from typing import Any
 
 from simbox._png import parse_and_validate_png_file
-from simbox.carplay.hid import tap_linux_carplay
+from simbox.carplay.attachment import clear_attachment, has_attachment, write_attachment
+from simbox.carplay.hid import forget_carplay_services, tap_linux_carplay
 from simbox.carplay.linux import (
     capture_linux_carplay,
+    detach_linux_carplay,
     enable_linux_carplay,
+    linux_target,
     missing_condition,
 )
 from simbox.carplay.models import (
@@ -63,6 +67,10 @@ class LinuxX86SimBackend:
             ((720, 480), (800, 480)),
         )
 
+    def target(self, udid: str) -> str:
+        del udid
+        return linux_target()
+
     def list_displays(self, session: SessionRecord) -> list[CarPlayDisplay]:
         del session
         if missing_condition() is not None:
@@ -76,7 +84,12 @@ class LinuxX86SimBackend:
         app: AppProfile,
     ) -> CarPlayDisplay:
         del app
+        forget_carplay_services()
         return enable_linux_carplay(session, display)
+
+    def detach(self, session: SessionRecord) -> None:
+        forget_carplay_services()
+        detach_linux_carplay(session)
 
     def capture(self, session: SessionRecord, dest: Path) -> Path:
         return capture_linux_carplay(session, dest)
@@ -105,6 +118,9 @@ class MacSimBackend:
             "and captures with simctl screenshot.",
             ((800, 480), (748, 456), (768, 1024), (1920, 720)),
         )
+
+    def target(self, udid: str) -> str:
+        return udid.upper()
 
     def _udid(self, session: SessionRecord) -> str:
         if not session.udid or not _UDID_RE.match(session.udid):
@@ -190,22 +206,33 @@ class MacSimBackend:
         except CarPlayError:
             return
 
-    def _simulator_window_title(self, udid: str) -> str:
-        payload = json.loads(self._simctl(["list", "devices", "-j"]))
-        devices = payload.get("devices", {})
+    def _find_device(self, udid: str) -> tuple[str, dict[str, Any]] | None:
+        """Return the runtime id and simctl row for one simulator."""
+        try:
+            payload = json.loads(self._simctl(["list", "devices", "-j"]))
+        except ValueError as exc:
+            raise CarPlayError("simctl device list is invalid") from exc
+        devices = payload.get("devices", {}) if isinstance(payload, dict) else None
         if not isinstance(devices, dict):
             raise CarPlayError("simctl device list is invalid")
         for runtime, rows in devices.items():
             if not isinstance(rows, list):
                 continue
             for row in rows:
-                if isinstance(row, dict) and row.get("udid") == udid:
-                    name = str(row.get("name") or "iPhone")
-                    version = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)", str(runtime))
-                    if version is None:
-                        return name
-                    return f"{name} - iOS {version[1]}.{version[2]}"
-        raise CarPlayError(f"Simulator device {udid} was not found")
+                if isinstance(row, dict) and str(row.get("udid")).upper() == udid.upper():
+                    return str(runtime), row
+        return None
+
+    def _simulator_window_title(self, udid: str) -> str:
+        found = self._find_device(udid)
+        if found is None:
+            raise CarPlayError(f"Simulator device {udid} was not found")
+        runtime, row = found
+        name = str(row.get("name") or "iPhone")
+        version = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)", runtime)
+        if version is None:
+            return name
+        return f"{name} - iOS {version[1]}.{version[2]}"
 
     def _enable_via_simulator_menu(self, session: SessionRecord) -> None:
         if shutil.which("osascript") is None:
@@ -260,6 +287,8 @@ class MacSimBackend:
             raise CarPlayError("mac-sim cannot attach a CarPlay display", hint=caps.reason)
         found = self._carplay_display(session)
         if found is None:
+            # A display that was already connected belongs to the user, so only this is recorded.
+            write_attachment(session, {"udid": self._udid(session)})
             self._power_on_external(session)
             found = self._wait_for_carplay(session)
         if found is None:
@@ -281,6 +310,37 @@ class MacSimBackend:
                 f"profile wants {display.width}x{display.height}"
             )
         return found
+
+    def detach(self, session: SessionRecord) -> None:
+        if not has_attachment(session):
+            return
+        device = self._find_device(self._udid(session))
+        if device is not None and device[1].get("state") == "Booted":
+            self._power_off_carplay(session)
+        clear_attachment(session)
+
+    def _power_off_carplay(self, session: SessionRecord) -> None:
+        found = self._carplay_display(session)
+        if found is None:
+            return
+        self._simctl(
+            [
+                "io",
+                self._udid(session),
+                "screenConfig",
+                f"--display={found.screen_id}",
+                "power",
+                "off",
+            ]
+        )
+        deadline = time.monotonic() + 4.0
+        while self._carplay_display(session) is not None:
+            if time.monotonic() >= deadline:
+                raise CarPlayError(
+                    "mac-sim cannot detach the CarPlay display",
+                    hint="Close the CarPlay window in Simulator, then stop the session again.",
+                )
+            time.sleep(0.25)
 
     def capture(self, session: SessionRecord, dest: Path) -> Path:
         found = self._carplay_display(session)

@@ -14,10 +14,12 @@ import json
 import os
 import struct
 import zlib
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from simbox._png import ParsedPng, parse_and_validate_png_file, unfilter_scanline
+from simbox.carplay.attachment import clear_attachment, read_attachment, write_attachment
 from simbox.carplay.models import CarPlayDisplay, DisplayProfile, SessionRecord
 from simbox.core.subproc import run_argv
 from simbox.core.validate import validate_safe_segment
@@ -112,6 +114,15 @@ def load_inputs() -> LinuxCarPlayInputs:
         runtime=_env_path(_RUNTIME_ENV),
         screen_fix=_env_path(_SCREEN_FIX_ENV),
     )
+
+
+def linux_target() -> str:
+    """Name the configured device, or the HID endpoint when no device name is set."""
+    for name in (_DEVICE_ENV, _DATA_ENV, "SIMBOX_CARPLAY_HID_SOCKET", "SIMHID_SOCKET"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return ""
 
 
 def _configured_path(name: str) -> Path | None:
@@ -271,12 +282,15 @@ def linux_display_profile(display: DisplayProfile) -> DisplayProfile:
     )
 
 
+def stark_config_path(data_dir: Path) -> Path:
+    return data_dir / "Library" / "Application Support" / "Simulator" / "extended_display.plist"
+
+
 def write_stark_config(data_dir: Path, display: DisplayProfile) -> Path:
     """Write StarkConfig for TVOut. Does not change the phone display scale."""
     chosen = linux_display_profile(display)
-    dest_dir = data_dir / "Library" / "Application Support" / "Simulator"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / "extended_display.plist"
+    dest = stark_config_path(data_dir)
+    dest.parent.mkdir(parents=True, exist_ok=True)
     body = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
@@ -590,8 +604,14 @@ def holder_bind_argv(holder_pid: int, source: Path, target: Path) -> list[str]:
     ]
 
 
-def bind_carplay_libraries(inputs: LinuxCarPlayInputs) -> None:
-    """Bind the TVOut framebuffer and the private cache copy in the holder namespace."""
+def bind_carplay_libraries(
+    inputs: LinuxCarPlayInputs, record: Callable[[tuple[str, ...]], None]
+) -> None:
+    """Bind the TVOut framebuffer and the private cache copy in the holder namespace.
+
+    ``record`` receives every bound target. It runs before each mount, and again without
+    the target when that mount fails.
+    """
     if (
         inputs.holder_pid is None
         or inputs.simfb is None
@@ -608,6 +628,7 @@ def bind_carplay_libraries(inputs: LinuxCarPlayInputs) -> None:
             "linux-x86sim cannot attach a CarPlay display",
             hint="condition 3: refusing to bind the installed shared cache onto itself",
         )
+    bound: tuple[str, ...] = ()
     for source, target in (
         (inputs.simfb, inputs.simfb_target),
         (inputs.cache_copy, inputs.installed_cache),
@@ -615,6 +636,7 @@ def bind_carplay_libraries(inputs: LinuxCarPlayInputs) -> None:
         argv = holder_bind_argv(inputs.holder_pid, source, target)
         if "unshare" in argv:
             raise CarPlayError("refusing a bind outside the Darling holder mount namespace")
+        record((*bound, str(target)))
         try:
             proc = run_argv(argv, timeout=15.0, c_locale=True)
         except SubprocessError as exc:
@@ -623,10 +645,12 @@ def bind_carplay_libraries(inputs: LinuxCarPlayInputs) -> None:
                 hint=f"bind mount failed for {target}",
             ) from exc
         if proc.returncode != 0:
+            record(bound)
             raise CarPlayError(
                 "linux-x86sim cannot attach a CarPlay display",
                 hint=f"bind mount failed for {target}: {proc.stderr.strip()}",
             )
+        bound = (*bound, str(target))
 
 
 @dataclass(frozen=True)
@@ -732,28 +756,103 @@ def start_named_device_from_holder(inputs: LinuxCarPlayInputs) -> None:
         )
 
 
+@dataclass(frozen=True)
+class _LinuxAttachment:
+    """Host changes made by one enable, recorded so detach does not depend on the environment."""
+
+    x86sim: str
+    device: str
+    holder_pid: int
+    mount_namespace: int | None
+    trigger: str
+    stark_config: str
+    binds: tuple[str, ...] = ()
+    started: bool = False
+
+
+def _mount_namespace(pid: int) -> int | None:
+    """Identify the holder's mount namespace, or None when that process is gone."""
+    try:
+        return os.stat(f"/proc/{pid}/ns/mnt").st_ino
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def _stop_device(binary: Path, device: str, *, action: str) -> None:
+    stopped = run_argv([str(binary), "stop", device], timeout=60.0, c_locale=True)
+    if stopped.returncode != 0:
+        raise CarPlayError(
+            f"linux-x86sim cannot {action} a CarPlay display",
+            hint=f"condition 1: could not stop device {device}",
+        )
+
+
+def detach_linux_carplay(session: SessionRecord) -> None:
+    """Stop the device this session started, then undo its binds and files."""
+    payload = read_attachment(session)
+    if payload is None:
+        return
+    try:
+        state = _LinuxAttachment(**payload)
+    except TypeError as exc:
+        raise CarPlayError("CarPlay attachment record is invalid") from exc
+    binary = Path(state.x86sim)
+    if state.started and device_is_running(binary, state.device):
+        _stop_device(binary, state.device, action="detach")
+    # A different namespace means the holder restarted, and its mounts went with it.
+    if state.binds and _mount_namespace(state.holder_pid) == state.mount_namespace:
+        for target in reversed(state.binds):
+            # Other devices may still map the cache, so the unmount has to be lazy.
+            argv = ["nsenter", f"--mount=/proc/{state.holder_pid}/ns/mnt", "--"]
+            proc = run_argv([*argv, "umount", "-l", target], timeout=15.0, c_locale=True)
+            if proc.returncode != 0 and "not mounted" not in proc.stderr:
+                raise CarPlayError(
+                    "linux-x86sim cannot detach a CarPlay display",
+                    hint=f"unmount failed for {target}: {proc.stderr.strip()}",
+                )
+    for path in (state.trigger, state.stark_config):
+        if path:
+            Path(path).unlink(missing_ok=True)
+    clear_attachment(session)
+
+
 def enable_linux_carplay(session: SessionRecord, display: DisplayProfile) -> CarPlayDisplay:
     """Apply the proven Linux start conditions that this host can supply."""
     inputs = require_ready()
-    if inputs.data_dir is None or inputs.power_dir is None:
+    if (
+        inputs.data_dir is None
+        or inputs.power_dir is None
+        or inputs.x86sim is None
+        or inputs.holder_pid is None
+    ):
         raise CarPlayError(
             "linux-x86sim cannot attach a CarPlay display",
-            hint="condition 2: device data or display-2 power directory is missing",
+            hint="condition 2: x86sim, holder pid, device data or power directory is missing",
         )
     chosen = linux_display_profile(display)
+    # A retry must not stack a second set of bind mounts on the first.
+    detach_linux_carplay(session)
     before = mode_log_snapshot(inputs.mode_log)
-    if inputs.x86sim is not None and device_is_running(inputs.x86sim, inputs.device):
-        stopped = run_argv(
-            [str(inputs.x86sim), "stop", inputs.device],
-            timeout=60.0,
-            c_locale=True,
-        )
-        if stopped.returncode != 0:
-            raise CarPlayError(
-                "linux-x86sim cannot attach a CarPlay display",
-                hint=f"condition 1: could not stop device {inputs.device}",
-            )
-    bind_carplay_libraries(inputs)
+    if device_is_running(inputs.x86sim, inputs.device):
+        _stop_device(inputs.x86sim, inputs.device, action="attach")
+    trigger = inputs.power_dir / "simfb-power-tvout"
+    stark_config = stark_config_path(inputs.data_dir)
+    state = _LinuxAttachment(
+        str(inputs.x86sim),
+        inputs.device,
+        inputs.holder_pid,
+        _mount_namespace(inputs.holder_pid),
+        str(trigger),
+        "" if stark_config.exists() else str(stark_config),
+    )
+
+    def record(binds: tuple[str, ...], *, started: bool = False) -> None:
+        nonlocal state
+        state = replace(state, binds=binds, started=started)
+        write_attachment(session, asdict(state))
+
+    bind_carplay_libraries(inputs, record)
+    record(state.binds, started=True)
     start_named_device_from_holder(inputs)
     write_stark_config(inputs.data_dir, chosen)
     existing = os.environ.get("X86SIM_A64_DYLD_INSERT_LIBRARIES", "")
@@ -762,7 +861,6 @@ def enable_linux_carplay(session: SessionRecord, display: DisplayProfile) -> Car
             existing, inputs.shim, inputs.screen_fix
         )
     _start_carplay_services(inputs)
-    trigger = inputs.power_dir / "simfb-power-tvout"
     trigger.write_text("on\n", encoding="utf-8")
     require_scale2_mode(inputs, before)
     return CarPlayDisplay(
@@ -815,7 +913,4 @@ def capture_linux_carplay(session: SessionRecord, dest: Path) -> Path:
         tmp.unlink(missing_ok=True)
         dest.unlink(missing_ok=True)
         raise
-    workdir_frame = Path(session.workdir) / "carplay.png"
-    if dest.resolve() != workdir_frame.resolve():
-        workdir_frame.write_bytes(dest.read_bytes())
     return dest

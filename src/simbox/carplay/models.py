@@ -84,6 +84,7 @@ class SessionRecord:
     expires_at: float
     attached: bool = False
     udid: str = ""
+    target: str = ""
 
     def to_dict(self, *, include_token: bool = False) -> dict[str, Any]:
         payload = asdict(self)

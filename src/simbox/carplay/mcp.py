@@ -93,8 +93,6 @@ def call_tool(name: str, arguments: dict[str, Any], manager: SessionManager) -> 
     if name == "carplay_screenshot":
         record = manager.get(session_id, lease_token=lease)
         dest = Path(record.workdir) / "carplay.png"
-        if dest.exists():
-            dest.unlink()
         written = manager.capture(session_id, dest, lease_token=lease)
         return _result({"path": str(written)})
     if name == "carplay_tap":
