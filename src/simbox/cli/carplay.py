@@ -199,7 +199,8 @@ def handle_carplay_command(
         if args.json:
             raise CarPlayError("simbox carplay serve does not support --json")
         server = resolve_attr("serve_carplay_http")(host=args.host, port=args.port, paths=paths)
-        print(f"CarPlay HTTP on http://{args.host}:{args.port}/v1/health")
+        url_host = f"[{args.host}]" if ":" in args.host else args.host
+        print(f"CarPlay HTTP on http://{url_host}:{args.port}/v1/health")
         try:
             server.serve_forever()
         finally:

@@ -17,7 +17,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from simbox._png import ParsedPng, parse_and_validate_png_file
+from simbox._png import ParsedPng, parse_and_validate_png_file, unfilter_scanline
 from simbox.carplay.models import CarPlayDisplay, DisplayProfile, SessionRecord
 from simbox.core.subproc import run_argv
 from simbox.core.validate import validate_safe_segment
@@ -52,6 +52,9 @@ _POWER_TRIGGER = b"simfb-power-tvout"
 _TVOUT_NAME = b"PurpleTVOut"
 _SCALE2_MODE = "360x240@2x"
 _SCALE3_MODE = "240x160@3x"
+_REQUIRED_LIBRARIES = ("libsimshim.dylib", "libsimaudio.dylib")
+_MODE_LOG_TAIL = 4096
+_MODE_LOG_MAX_READ = 4 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -293,8 +296,11 @@ def write_stark_config(data_dir: Path, display: DisplayProfile) -> Path:
 
 
 def dyld_insert_libraries(existing: str, shim: Path, screen_fix: Path | None = None) -> str:
-    """Keep libsimshim and libsimaudio, then append the CarPlay shim and optional screen fix."""
-    parts = [part for part in existing.split(":") if part]
+    """Append the CarPlay shim and optional screen fix after the libraries x86Sim needs.
+
+    An unset or empty list gets the required libraries. A caller's own list stays as given.
+    """
+    parts = [part for part in existing.split(":") if part.strip()] or list(_REQUIRED_LIBRARIES)
     for library in (shim, screen_fix):
         if library is None:
             continue
@@ -358,32 +364,33 @@ def read_ring_png(ring_path: Path) -> bytes:
 
 def _sample_stats(parsed: ParsedPng) -> tuple[int, float]:
     """Return unique sampled colors and the fraction of near-black pixels."""
-    raw = parsed.raw_pixels
-    width = parsed.width
-    height = parsed.height
-    channels = 3 if parsed.color_type == 2 else parsed.channels
-    row_bytes = 1 + width * channels
+    if parsed.color_type not in (2, 6) or parsed.interlace:
+        raise CarPlayError("CarPlay capture must be a non-interlaced RGB or RGBA PNG")
+    sample_bytes = parsed.bit_depth // 8
+    bpp = parsed.channels * sample_bytes
+    stride = parsed.width * bpp
+    row = zero_row = bytes(stride)
+    zero_tail = memoryview(zero_row)[bpp:]
     colors: set[tuple[int, int, int]] = set()
     black = 0
     total = 0
-    step_y = max(1, height // 40)
-    step_x = max(1, width // 40)
-    for y in range(0, height, step_y):
-        row = raw[y * row_bytes : (y + 1) * row_bytes]
-        if not row or row[0] != 0:
+    step_y = max(1, parsed.height // 40)
+    step_x = max(1, parsed.width // 40)
+    for y in range(parsed.height):
+        start = y * (stride + 1)
+        raw = parsed.raw_pixels[start + 1 : start + 1 + stride]
+        # Every row is decoded because later filters refer to the row above.
+        row = unfilter_scanline(
+            parsed.raw_pixels[start], raw, row, bpp, zero_row, zero_tail=zero_tail
+        )
+        if y % step_y:
             continue
-        for x in range(0, width, step_x):
-            offset = 1 + x * channels
-            pixel = row[offset : offset + channels]
-            if len(pixel) < 3:
-                continue
-            red, green, blue = pixel[0], pixel[1], pixel[2]
+        for offset in range(0, stride, step_x * bpp):
+            red, green, blue = row[offset : offset + 3 * sample_bytes : sample_bytes]
             colors.add((red, green, blue))
             total += 1
             if red < 8 and green < 8 and blue < 8:
                 black += 1
-    if total == 0:
-        return 0, 1.0
     return len(colors), black / total
 
 
@@ -514,7 +521,7 @@ def _start_carplay_services(inputs: LinuxCarPlayInputs) -> None:
             hint="SIMBOX_CARPLAY_SCREEN_FIX path must not contain whitespace",
         )
     libraries = dyld_insert_libraries(
-        os.environ.get("X86SIM_A64_DYLD_INSERT_LIBRARIES", "libsimshim.dylib:libsimaudio.dylib"),
+        os.environ.get("X86SIM_A64_DYLD_INSERT_LIBRARIES", ""),
         inputs.shim,
         inputs.screen_fix,
     )
@@ -622,40 +629,52 @@ def bind_carplay_libraries(inputs: LinuxCarPlayInputs) -> None:
             )
 
 
-def mode_log_snapshot(path: Path | None) -> tuple[int, int] | None:
-    """Return size and mtime before enable, so a stale scale-2 line is not reused."""
+@dataclass(frozen=True)
+class ModeLogMark:
+    """Where the mode log ended before enable, and enough to notice a replaced file."""
+
+    device: int
+    inode: int
+    size: int
+    tail: bytes
+
+
+def mode_log_snapshot(path: Path | None) -> ModeLogMark | None:
+    """Mark the end of the mode log, so an earlier scale-2 line is not reused."""
     if path is None or not path.is_file():
         return None
-    stat = path.stat()
-    return stat.st_size, stat.st_mtime_ns
+    with path.open("rb") as handle:
+        stat = os.fstat(handle.fileno())
+        handle.seek(max(0, stat.st_size - _MODE_LOG_TAIL))
+        tail = handle.read(min(stat.st_size, _MODE_LOG_TAIL))
+    return ModeLogMark(stat.st_dev, stat.st_ino, stat.st_size, tail)
 
 
-def require_scale2_mode(
-    inputs: LinuxCarPlayInputs,
-    before: tuple[int, int] | None,
-) -> None:
+def _new_mode_text(path: Path, before: ModeLogMark | None) -> str:
+    """Return log text written after the mark. A rotated or truncated log is all new."""
+    with path.open("rb") as handle:
+        stat = os.fstat(handle.fileno())
+        start = 0
+        if before is not None and (stat.st_dev, stat.st_ino) == (before.device, before.inode):
+            handle.seek(max(0, before.size - len(before.tail)))
+            if stat.st_size >= before.size and handle.read(len(before.tail)) == before.tail:
+                start = before.size
+        handle.seek(max(start, stat.st_size - _MODE_LOG_MAX_READ))
+        return handle.read(_MODE_LOG_MAX_READ).decode("utf-8", errors="replace")
+
+
+def require_scale2_mode(inputs: LinuxCarPlayInputs, before: ModeLogMark | None) -> None:
     """Accept scale 2 from the bound library digest, or from a mode line written after enable."""
-    source_ok = inputs.simfb is not None and binary_is_scale2(inputs.simfb)
-    if inputs.mode_log is None or not inputs.mode_log.is_file():
-        if source_ok:
-            return
-        raise CarPlayError(
-            "linux-x86sim cannot attach a CarPlay display",
-            hint=(
-                "condition 5: bound library is not the scale-2 digest and no fresh TVOut mode line"
-            ),
-        )
-    stat = inputs.mode_log.stat()
-    fresh = before is None or (stat.st_size, stat.st_mtime_ns) != before
-    text = inputs.mode_log.read_text(encoding="utf-8", errors="replace")
-    if fresh and _SCALE3_MODE in text and text.rfind(_SCALE3_MODE) > text.rfind(_SCALE2_MODE):
+    text = ""
+    if inputs.mode_log is not None and inputs.mode_log.is_file():
+        text = _new_mode_text(inputs.mode_log, before)
+    scale2, scale3 = text.rfind(_SCALE2_MODE), text.rfind(_SCALE3_MODE)
+    if scale3 > scale2:
         raise CarPlayError(
             "linux-x86sim cannot attach a CarPlay display",
             hint="condition 5: TVOut is 240x160@3x; the framebuffer must use 360x240@2x",
         )
-    if fresh and _SCALE2_MODE in text:
-        return
-    if source_ok and not (fresh and _SCALE3_MODE in text):
+    if scale2 >= 0 or (inputs.simfb is not None and binary_is_scale2(inputs.simfb)):
         return
     raise CarPlayError(
         "linux-x86sim cannot attach a CarPlay display",

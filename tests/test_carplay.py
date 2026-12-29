@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import socket
 import struct
@@ -35,10 +36,11 @@ from simbox.carplay.linux import (
     library_supports_carplay,
     linux_display_profile,
     missing_condition,
+    mode_log_snapshot,
     require_scale2_mode,
     write_stark_config,
 )
-from simbox.carplay.mcp import call_tool
+from simbox.carplay.mcp import call_tool, serve_carplay_mcp
 from simbox.carplay.models import (
     AppProfile,
     BackendCapabilities,
@@ -333,7 +335,7 @@ def test_silent_spawn_succeeds_and_stale_scale2_log_is_rejected(
 
     log = tmp_path / "mode.log"
     log.write_text("PurpleTVOut 360x240@2x\n", encoding="utf-8")
-    before = (log.stat().st_size, log.stat().st_mtime_ns)
+    before = mode_log_snapshot(log)
     inputs = LinuxCarPlayInputs(
         None,
         None,
@@ -354,6 +356,27 @@ def test_silent_spawn_succeeds_and_stale_scale2_log_is_rejected(
     with pytest.raises(CarPlayError, match="cannot attach") as stale:
         require_scale2_mode(inputs, before)
     assert stale.value.hint is not None and "scale 2" in stale.value.hint
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write("unrelated line\n")
+    with pytest.raises(CarPlayError, match="cannot attach"):
+        require_scale2_mode(inputs, before)
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write("PurpleTVOut 360x240@2x\n")
+    require_scale2_mode(inputs, before)
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write("PurpleTVOut 240x160@3x\n")
+    with pytest.raises(CarPlayError, match="cannot attach"):
+        require_scale2_mode(inputs, before)
+
+    log.write_text("360x240@2x\n", encoding="utf-8")
+    require_scale2_mode(inputs, before)
+    before = mode_log_snapshot(log)
+    log.rename(tmp_path / "mode.log.1")
+    log.write_text("a rotated log that is longer than before\n", encoding="utf-8")
+    with pytest.raises(CarPlayError, match="cannot attach"):
+        require_scale2_mode(inputs, before)
+    log.write_text("a rotated log\nPurpleTVOut 360x240@2x\n", encoding="utf-8")
+    require_scale2_mode(inputs, before)
 
     older = tmp_path / "older-simfb"
     older.write_bytes(b"older TVOut library")
@@ -940,3 +963,133 @@ def test_screen_fix_appends_when_present_and_fails_when_missing_or_spaced(
     spaced_inputs = _ready_linux_inputs(spaced_root, spaced)
     spaced_gap = missing_condition(spaced_inputs)
     assert spaced_gap is not None and "whitespace" in spaced_gap
+
+
+@pytest.mark.parametrize("existing", ["", ":", " "])
+def test_empty_insert_list_keeps_the_required_libraries(existing: str) -> None:
+    joined = dyld_insert_libraries(existing, Path("/tmp/shim.dylib"))
+    assert joined == "libsimshim.dylib:libsimaudio.dylib:/tmp/shim.dylib"
+    assert dyld_insert_libraries("/opt/own.dylib", Path("/tmp/shim.dylib")) == (
+        "/opt/own.dylib:/tmp/shim.dylib"
+    )
+
+
+@pytest.mark.parametrize("color_type", [2, 6])
+@pytest.mark.parametrize("filter_type", [1, 2])
+def test_frame_check_decodes_png_filters(tmp_path: Path, filter_type: int, color_type: int) -> None:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    channels = 3 if color_type == 2 else 4
+    stride = 720 * channels
+    prev = bytes(stride)
+    rows = bytearray()
+    for y in range(480):
+        row = bytes(((i // channels) * 3 + y * 5 + i % channels) % 256 for i in range(stride))
+        left = bytes(channels) + row[:-channels]
+        base = left if filter_type == 1 else prev
+        rows.append(filter_type)
+        rows.extend((value - other) & 0xFF for value, other in zip(row, base, strict=True))
+        prev = row
+    path = tmp_path / "filtered.png"
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 720, 480, 8, color_type, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(bytes(rows)))
+        + chunk(b"IEND", b"")
+    )
+    accept_carplay_frame(path, display_id="2")
+
+
+def test_mcp_server_survives_malformed_requests(
+    paths: SimboxPaths, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lines = [
+        "{",
+        "[]",
+        '{"id":1,"method":"tools/call","params":[1]}',
+        '{"id":2,"method":"tools/call","params":{"name":"carplay_start","arguments":[1]}}',
+        '{"id":3,"method":"tools/list"}',
+    ]
+    monkeypatch.setattr("sys.stdin", io.StringIO("\n".join(lines) + "\n"))
+    serve_carplay_mcp(paths)
+    replies = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [item.get("error", {}).get("code") for item in replies] == [
+        -32700,
+        -32600,
+        -32602,
+        -32602,
+        None,
+    ]
+    assert [item["id"] for item in replies] == [None, None, 1, 2, 3]
+    schemas = {item["name"]: item["inputSchema"] for item in replies[4]["result"]["tools"]}
+    assert {"x", "y"} <= set(schemas["carplay_tap"]["required"])
+    assert "udid" in schemas["carplay_start"]["properties"]
+
+
+def test_mcp_start_keeps_the_udid_and_tap_needs_both_coordinates(
+    paths: SimboxPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    taps: list[tuple[float, float]] = []
+    monkeypatch.setattr(
+        "simbox.carplay.backends.tap_linux_carplay", lambda x, y: taps.append((x, y))
+    )
+    manager = SessionManager(paths)
+    started = call_tool("carplay_start", {"udid": "ABC"}, manager)
+    session = json.loads(started["content"][0]["text"])["session"]
+    assert session["udid"] == "ABC"
+    leased = {"session_id": session["session_id"], "lease": session["lease_token"]}
+    for bad in ({}, {"x": 1}, {"y": 1}, {"x": None, "y": 1}, {"x": True, "y": 1}):
+        with pytest.raises(CarPlayError, match=r"^[xy] "):
+            call_tool("carplay_tap", {**leased, **bad}, manager)
+    assert taps == []
+    call_tool("carplay_tap", {**leased, "x": 0, "y": 0}, manager)
+    assert taps == [(0.0, 0.0)]
+
+
+def test_http_rejects_bad_fields_with_json_errors(paths: SimboxPaths) -> None:
+    record = SessionManager(paths).start()
+    server = serve_carplay_http(host="127.0.0.1", port=0, paths=paths)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    tap = f"/v1/sessions/{record.session_id}/tap"
+    try:
+        conn = HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        for path, body in (
+            (tap, "{}"),
+            (tap, '{"x":null,"y":1}'),
+            (tap, '{"x":1}'),
+            ("/v1/sessions", '{"ttl_seconds":null}'),
+            ("/v1/sessions", '{"ttl_seconds":"60"}'),
+            ("/v1/sessions", '{"app":null}'),
+        ):
+            conn.request("POST", path, body=body, headers={"X-Simbox-Lease": record.lease_token})
+            response = conn.getresponse()
+            assert response.status == 400
+            assert json.loads(response.read())["ok"] is False
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_http_serves_ipv6_loopback(paths: SimboxPaths) -> None:
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.bind(("::1", 0))
+    except OSError:
+        pytest.skip("IPv6 loopback is unavailable")
+    server = serve_carplay_http(host="::1", port=0, paths=paths)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn = HTTPConnection("::1", server.server_address[1], timeout=5)
+        conn.request("GET", "/v1/health")
+        assert conn.getresponse().status == 200
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

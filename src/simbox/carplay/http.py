@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from simbox.carplay.backends import list_backends
+from simbox.carplay.fields import integer_field, number_field, text_field
 from simbox.carplay.profiles import load_app_profiles, load_display_profiles
 from simbox.carplay.review import review_frame
 from simbox.carplay.sessions import SessionManager
@@ -25,6 +27,10 @@ def _is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return host in {"localhost"}
+
+
+class _IPv6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
 
 
 class CarPlayHandler(BaseHTTPRequestHandler):
@@ -102,11 +108,11 @@ class CarPlayHandler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/v1/sessions":
             body = self._read_json()
             record = manager.start(
-                backend=str(body.get("backend", "auto")),
-                app_id=str(body.get("app", "charge-a-smile")),
-                display_id=str(body.get("display", "default")),
-                ttl_seconds=int(body.get("ttl_seconds", 3600)),
-                udid=str(body.get("udid", "")),
+                backend=text_field(body, "backend", "auto"),
+                app_id=text_field(body, "app", "charge-a-smile"),
+                display_id=text_field(body, "display", "default"),
+                ttl_seconds=integer_field(body, "ttl_seconds", 3600),
+                udid=text_field(body, "udid"),
             )
             self._send(201, {"ok": True, "session": record.to_dict(include_token=True)})
             return
@@ -162,7 +168,8 @@ class CarPlayHandler(BaseHTTPRequestHandler):
             return
         if method == "POST" and action == "tap":
             body = self._read_json()
-            manager.tap(session_id, float(body["x"]), float(body["y"]), lease_token=token)
+            x, y = number_field(body, "x"), number_field(body, "y")
+            manager.tap(session_id, x, y, lease_token=token)
             self._send(200, {"ok": True})
             return
         self._send(404, {"ok": False, "error": "not found"})
@@ -182,4 +189,5 @@ def serve_carplay_http(
         pass
 
     BoundHandler.manager = manager
-    return ThreadingHTTPServer((host, port), BoundHandler)
+    server_class = _IPv6Server if ":" in host else ThreadingHTTPServer
+    return server_class((host, port), BoundHandler)
