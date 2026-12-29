@@ -11,7 +11,8 @@ Callers talk to sessions, profiles, and a backend protocol. Engines plug in behi
 - `simbox carplay start` creates an isolated session with its own id, lease token, loopback port, and workdir under `$SIMBOX_HOME/carplay`. Start returns the token.
 - Status, enable, screenshot, tap, and stop require that token. A missing or wrong token fails and does not change the session.
 - `simbox carplay list` and `GET /v1/sessions` omit lease tokens.
-- Several sessions can run at once, up to 32. Stop or lease expiry removes the workdir and frees the port.
+- Several sessions can run at once, up to 32, but each device has one live lease. Linux uses `SIMBOX_CARPLAY_DEVICE` as the device, and `mac-sim` uses the UDID. A second `start` for the same device fails and names the session that holds it.
+- Stop or lease expiry detaches the display, removes the workdir, and frees the port. See [Stop and expiry](#stop-and-expiry).
 - `simbox carplay serve` exposes the same operations as loopback JSON HTTP.
 - On Darwin with `xcrun`, `mac-sim` can turn the CarPlay/TVOut display on and capture a PNG into the session workdir.
 - Extra display sizes and apps load from `$SIMBOX_HOME/carplay/displays/*.toml` and `$SIMBOX_HOME/carplay/apps/*.toml`.
@@ -42,7 +43,7 @@ CLI / HTTP
     │
 SessionManager  leases, ports, workdirs, TTL cleanup
     │
-CarPlayBackend  probe, list_displays, enable, capture, tap
+CarPlayBackend  probe, target, list_displays, enable, detach, capture, tap
     ├── linux-x86sim
     ├── mac-sim
     └── your backend, after register_backend()
@@ -65,6 +66,15 @@ simbox carplay serve --host 127.0.0.1 --port 8765
 ```
 
 `enable` is the attach step. `start` only reserves isolation. On a Linux host that cannot apply the proven conditions, `enable` fails and names the missing condition.
+
+### Stop and expiry
+
+Detach undoes only what the session's own `enable` changed. A session that never ran `enable` leaves the device alone.
+
+- **Linux.** Detach stops the named device, unmounts the two binds in the holder namespace, and removes the display-2 trigger and the `extended_display.plist` it created. The device stays stopped. Start it again to use the phone without CarPlay.
+- **Mac.** Detach turns the display off with `simctl io <udid> screenConfig --display=<id> power off`. A display that was already connected before `enable` stays on. If the display remains connected, close the CarPlay window in Simulator and stop the session again.
+
+Expired sessions are cleaned up by the next CarPlay command, not by a background timer. If detach fails, the session keeps its device until a later command succeeds.
 
 ## HTTP for agents
 
@@ -100,8 +110,9 @@ A failed attach returns HTTP 400 and `"ok": false`. The server never returns a f
 1. Implement `simbox.carplay.protocol.CarPlayBackend`.
 2. `probe()` must report `can_attach_display=False` until the engine can attach a real CarPlay display.
 3. `enable()` and `capture()` must raise `CarPlayError` when attach or capture is impossible. Do not write a fake PNG.
-4. Call `simbox.carplay.backends.register_backend(YourBackend())` from your adapter module, then select it with `--backend your-name`.
-5. Keep host commands on argv lists with timeouts. Store runtime files under the session workdir.
+4. `target()` names the device that a session controls, so two leases cannot share it. `detach()` undoes `enable()` and must raise if the display may still be attached.
+5. Call `simbox.carplay.backends.register_backend(YourBackend())` from your adapter module, then select it with `--backend your-name`.
+6. Keep host commands on argv lists with timeouts. Store runtime files under the session workdir.
 
 A Linux engine backend should stay unavailable for attach until x86Sim (or another engine) can create an external CarPlay framebuffer, export that framebuffer, and accept CarPlay HID.
 
